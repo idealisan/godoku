@@ -1,104 +1,326 @@
 package adapters
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/idealisan/godoku/internal/api"
-	"github.com/idealisan/godoku/internal/parser"
-	"github.com/idealisan/godoku/internal/storage"
-	"github.com/idealisan/godoku/internal/web"
+	"github.com/idealisan/godoku/internal/auth"
+	"github.com/idealisan/godoku/internal/site"
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
-// dataDirFromReference locates the PHP reference data dir used by the
-// integration tests. It is optional: tests skip when it is unavailable.
-func dataDirFromReference(t *testing.T) string {
+// referenceDataDir locates the PHP reference data directory. In CI it is
+// provided by the workflow after checking out dokuwiki/dokuwiki. Missing data
+// is a hard failure: integration tests must never silently skip (audit #1).
+func referenceDataDir(t *testing.T) string {
 	t.Helper()
 	dir := os.Getenv("GODOKU_REF_DATA")
 	if dir == "" {
 		dir = filepath.Join(os.Getenv("HOME"), "Developer", "dokuwiki-reference", "data")
 	}
-	if _, err := os.Stat(filepath.Join(dir, "pages", "wiki", "welcome.txt")); err != nil {
-		t.Skipf("reference data dir not available at %s: %v", dir, err)
+	if info, err := os.Stat(filepath.Join(dir, "pages", "wiki", "welcome.txt")); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("reference data directory %q is unavailable (%v); set GODOKU_REF_DATA to dokuwiki/dokuwiki/data", dir, err)
 	}
 	return dir
 }
 
-func TestStackServesWelcomePage(t *testing.T) {
-	dataDir := dataDirFromReference(t)
-	store, err := storage.NewStore(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := parser.New(parser.Config{
-		BaseURL:         "/",
-		SiteURL:         "http://localhost:8080/",
-		MediaSalt:       "test",
-		Interwiki:       parser.DefaultConfig().Interwiki,
-		Acronyms:        parser.DefaultConfig().Acronyms,
-		MaxSectionLevel: 3,
-		RelNofollow:     true,
-	})
-	renderer := &ParserRenderer{Parser: p, WithTOC: true}
-	h, err := web.NewHandler(web.Config{
-		Store:     &WebStore{Store: store, DataDir: dataDir},
-		Renderer:  renderer,
-		BasePath:  "/",
-		Title:     "DokuWiki",
-		StartPage: "wiki:welcome",
-		Now:       func() time.Time { return time.Unix(1796396797, 0).UTC() },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+// testConfig builds the same site.Config the cmd/godoku binary uses.
+func testConfig(t *testing.T) site.Config {
+	t.Helper()
+	cfg := site.Default()
+	cfg.DataDir = referenceDataDir(t)
+	cfg.StartPage = "wiki:welcome"
+	cfg.SiteURL = "http://127.0.0.1:8899/"
+	cfg.AssetsDir = filepath.Join("..", "web", "testdata", "assets")
+	cfg.Now = func() time.Time { return time.Unix(1796396933, 0).UTC() }
+	cfg.TCSSeed = "4bfc33620f7172e07ce8577a7424e363"
+	cfg.TJQuerySeed = "8faf3dc90234d51a499f4f428a0eae43"
+	cfg.Remote = true
+	cfg.RemoteUser = ""
+	return cfg
+}
 
-	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome", nil)
+func serve(t *testing.T, cfg site.Config) *Server {
+	t.Helper()
+	srv, err := NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	return srv
+}
+
+func get(t *testing.T, srv *Server, target string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.Host = "127.0.0.1:8899"
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-
+	srv.Handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
+		t.Fatalf("GET %s: status = %d, body = %.300q", target, rec.Code, rec.Body.String())
 	}
-	body := rec.Body.String()
-	for _, want := range []string{
-		"<!DOCTYPE html>",
-		"Welcome to your new DokuWiki",
-		"id=\"welcome_to_your_new_dokuwiki\"",
-		"<!-- TOC START -->",
-		"<!-- TOC END -->",
-		"<div class=\"page group\">",
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("page HTML missing %q", want)
+	return rec
+}
+
+func postXML(t *testing.T, srv *Server, xml string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php", strings.NewReader(xml))
+	req.Header.Set("Content-Type", "text/xml")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("XML-RPC: status = %d, body = %.300q", rec.Code, rec.Body.String())
+	}
+	return rec
+}
+
+func postJSON(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/lib/exe/jsonrpc.php", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("JSON-RPC: status = %d, body = %.300q", rec.Code, rec.Body.String())
+	}
+	return rec
+}
+
+func golden(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatalf("read golden %s: %v", name, err)
+	}
+	return string(data)
+}
+
+// Volatile fields in the PHP page output (cache seeds, taskrunner timestamp,
+// page mtime, host) differ between generation and test runs. Normalizing only
+// those fields keeps the comparison byte-for-byte for every other byte.
+var (
+	reSeed    = regexp.MustCompile(`(tseed=)[0-9a-f]+`)
+	reTask    = regexp.MustCompile(`(taskrunner\.php\?id=[^&]+&)[0-9]+`)
+	reTimeTag = regexp.MustCompile(`<time datetime="[^"]+">[^<]*</time>`)
+	reRev     = regexp.MustCompile(`(name="rev" value=")[0-9]+(")`)
+	reHost    = regexp.MustCompile(`https?://[^/"']+`)
+)
+
+func normalizeVolatile(s string) string {
+	s = reSeed.ReplaceAllString(s, "${1}SEED")
+	s = reTask.ReplaceAllString(s, "${1}TIME")
+	s = reTimeTag.ReplaceAllString(s, `<time datetime="TIME">TIME</time>`)
+	s = reRev.ReplaceAllString(s, "${1}REV${2}")
+	s = reHost.ReplaceAllString(s, "http://HOST")
+	// The docInfo line varies with lock state; keep the structure but drop
+	// the volatile suffix after the formatted date.
+	s = strings.ReplaceAll(s, " (external edit)", "")
+	return s
+}
+
+func TestEndToEndWebPage(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+	rec := get(t, srv, "/doku.php?id=wiki:welcome")
+
+	want := normalizeVolatile(golden(t, "welcome.html"))
+	got := normalizeVolatile(rec.Body.String())
+	if got != want {
+		t.Errorf("web page differs from PHP golden; first difference:\n%s", firstDifference(want, got))
+	}
+}
+
+func TestEndToEndCleanURL(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+	rec := get(t, srv, "/wiki/welcome")
+	if !strings.Contains(rec.Body.String(), "Welcome to your new DokuWiki") {
+		t.Errorf("clean URL did not render the welcome page: %.300q", rec.Body.String())
+	}
+}
+
+func TestEndToEndXMLRPC(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+	rec := postXML(t, srv, `<?xml version="1.0"?><methodCall><methodName>wiki.getRPCVersionSupported</methodName><params></params></methodCall>`)
+	if got, want := rec.Body.String(), golden(t, "xmlrpc_version.xml"); got != want {
+		t.Errorf("XML-RPC version response:\ngot:  %q\nwant: %q", got, want)
+	}
+
+	rec = postXML(t, srv, `<?xml version="1.0"?><methodCall><methodName>wiki.getPage</methodName><params><param><value><string>wiki:welcome</string></value></param></params></methodCall>`)
+	if got, want := rec.Body.String(), golden(t, "xmlrpc_getpage.xml"); got != want {
+		t.Errorf("XML-RPC getPage response:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestEndToEndJSONRPC(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+	rec := postJSON(t, srv, `{"method":"wiki.getRPCVersionSupported","version":"1.1","id":1}`)
+	if got, want := rec.Body.String(), golden(t, "jsonrpc_version.json"); got != want {
+		t.Errorf("JSON-RPC response:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestEndToEndPutPageUpdatesStore(t *testing.T) {
+	cfg := testConfig(t)
+	// Use a copy of the reference data so the test does not mutate the
+	// shared fixture (other agents and CI jobs may use it concurrently).
+	dataDir := t.TempDir()
+	copyDir(t, cfg.DataDir, dataDir)
+	cfg.DataDir = dataDir
+	srv := serve(t, cfg)
+
+	const id = "wiki:integration_put"
+	const text = "==== integration ====\nwritten by end-to-end test\n"
+	xml := `<?xml version="1.0"?><methodCall><methodName>dokuwiki.putPage</methodName><params>` +
+		`<param><value><string>` + id + `</string></value></param>` +
+		`<param><value><string>` + text + `</string></value></param>` +
+		`<param><value><struct>` +
+		`<member><name>sum</name><value><string>e2e summary</string></value></member>` +
+		`</struct></value></param>` +
+		`</params></methodCall>`
+	rec := postXML(t, srv, xml)
+	if strings.Contains(rec.Body.String(), "<fault>") {
+		t.Fatalf("putPage failed: %s", rec.Body.String())
+	}
+	got, err := srv.Store.ReadPage(context.Background(), wiki.PageID(id), 0)
+	if err != nil {
+		t.Fatalf("ReadPage after putPage: %v", err)
+	}
+	if got != text {
+		t.Fatalf("stored page = %q, want %q", got, text)
+	}
+	info, err := srv.Store.PageInfo(context.Background(), wiki.PageID(id))
+	if err != nil || !info.Exists {
+		t.Fatalf("PageInfo after putPage: info=%+v err=%v", info, err)
+	}
+	meta, err := srv.Store.ReadMeta(context.Background(), wiki.PageID(id))
+	if err != nil {
+		t.Fatalf("ReadMeta after putPage: %v", err)
+	}
+	if meta.Summary != "e2e summary" {
+		t.Errorf("meta summary = %q, want %q", meta.Summary, "e2e summary")
+	}
+	revs, err := srv.Store.ListRevisions(context.Background(), wiki.PageID(id))
+	if err != nil {
+		t.Fatalf("ListRevisions: %v", err)
+	}
+	if len(revs) == 0 {
+		t.Error("putPage did not create a changelog/attic revision")
+	}
+}
+
+func TestEndToEndAuthChain(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.UseACL = true
+	cfg.ACLFile = filepath.Join("testdata", "acl.auth.php")
+	srv := serve(t, cfg)
+
+	ctx := context.Background()
+	// useacl=1 with "* @ALL 8" and "private:* @ALL 0".
+	if got := srv.Auth.CheckAccess(ctx, "wiki:welcome", wiki.Principal{}); got != 8 {
+		t.Errorf("public page permission = %d, want 8", got)
+	}
+	if got := srv.Auth.CheckAccess(ctx, "private:secret", wiki.Principal{}); got != 0 {
+		t.Errorf("private page permission = %d, want 0", got)
+	}
+	// REMOTE_USER header feeds WhoAmI through the request context.
+	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome", nil)
+	req.Header.Set("REMOTE_USER", "admin")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authenticated request status = %d", rec.Code)
+	}
+	// The concrete Auth type exposes the request-to-principal conversion used
+	// by the mux; verify the full chain produced an admin principal.
+	if impl, ok := srv.Auth.(*auth.Auth); ok {
+		principal := impl.PrincipalFromRequest(req)
+		if principal.User != "admin" || !principal.Admin {
+			t.Errorf("PrincipalFromRequest = %+v, want admin principal", principal)
+		}
+		if got := impl.WhoAmI(auth.WithPrincipal(context.Background(), principal)); got.User != "admin" {
+			t.Errorf("WhoAmI = %+v, want admin", got)
 		}
 	}
 }
 
-func TestAPIGetPageWithStorage(t *testing.T) {
-	dataDir := dataDirFromReference(t)
-	store, err := storage.NewStore(dataDir)
+// firstDifference returns a short human-readable diff pointer.
+func firstDifference(want, got string) string {
+	n := len(want)
+	if len(got) < n {
+		n = len(got)
+	}
+	for i := 0; i < n; i++ {
+		if want[i] != got[i] {
+			lo := i - 40
+			if lo < 0 {
+				lo = 0
+			}
+			hi := i + 40
+			if hi > len(want) {
+				hi = len(want)
+			}
+			ghi := i + 40
+			if ghi > len(got) {
+				ghi = len(got)
+			}
+			return "offset " + itoa(i) + "\nwant: " + want[lo:hi] + "\ngot:  " + got[lo:ghi]
+		}
+	}
+	if len(want) != len(got) {
+		return "length differs: want " + itoa(len(want)) + ", got " + itoa(len(got))
+	}
+	return "(no difference)"
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+// copyDir copies src to dst preserving file modes and modification times.
+func copyDir(t *testing.T, src, dst string) {
+	t.Helper()
+	entries, err := os.ReadDir(src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	apiConfig := api.DefaultConfig()
-	apiConfig.RemoteUser = "" // enable the API
-	srv := &api.Server{Config: apiConfig, Store: store}
-
-	requestXML := `<?xml version="1.0"?><methodCall><methodName>wiki.getPage</methodName><params><param><value><string>wiki:welcome</string></value></param></params></methodCall>`
-	req := httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php", strings.NewReader(requestXML))
-	req.Header.Set("Content-Type", "text/xml")
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), "Welcome to your new DokuWiki") {
-		t.Errorf("unexpected XML-RPC response: %.500q", rec.Body.String())
+	for _, e := range entries {
+		from := filepath.Join(src, e.Name())
+		to := filepath.Join(dst, e.Name())
+		if e.IsDir() {
+			if err := os.MkdirAll(to, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			copyDir(t, from, to)
+			continue
+		}
+		data, err := os.ReadFile(from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(to, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := e.Info(); err == nil {
+			_ = os.Chtimes(to, info.ModTime(), info.ModTime())
+		}
 	}
 }
