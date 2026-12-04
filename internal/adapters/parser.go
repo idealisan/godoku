@@ -20,6 +20,8 @@ import (
 type ParserRenderer struct {
 	Parser *parser.Parser
 	Site   site.Config
+	// Store is used to resolve internal link existence for each render.
+	Store wiki.Store
 
 	// WithTOC controls whether Render leaves the TOC wrapper in Body. When
 	// false, the TOC prefix is removed (used by getPageHTML golden fixtures
@@ -60,6 +62,13 @@ func (r *ParserRenderer) Render(ctx context.Context, rc wiki.RenderContext, text
 	}
 	if rc.TocMinHeads > 0 {
 		filled.TocMinHeads = rc.TocMinHeads
+	}
+	if filled.PageExists == nil && r.Store != nil {
+		store := r.Store
+		filled.PageExists = func(id wiki.PageID) bool {
+			ok, err := store.PageExists(ctx, id, 0)
+			return err == nil && ok
+		}
 	}
 
 	page, err := r.Parser.Render(ctx, filled, text)

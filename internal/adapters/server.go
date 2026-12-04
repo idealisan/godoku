@@ -59,7 +59,7 @@ func NewServer(cfg site.Config) (*Server, error) {
 		return nil, fmt.Errorf("adapters: auth: %w", err)
 	}
 
-	renderer := &ParserRenderer{Site: cfg, WithTOC: true}
+	renderer := &ParserRenderer{Site: cfg, Store: store, WithTOC: true}
 	webHandler, err := web.NewHandler(web.Config{
 		Store:     store,
 		Renderer:  renderer,
