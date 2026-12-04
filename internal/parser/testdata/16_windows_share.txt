@@ -1,0 +1,1 @@
+Windows shares like [[\\server\share|this]] are recognized, too.

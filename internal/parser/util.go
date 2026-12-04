@@ -181,6 +181,18 @@ func obfuscate(s string) string {
 
 func obfuscateURL(s string) string { return obfuscate(s) }
 
+func rawURLEncode(s string) string {
+	var b strings.Builder
+	for _, c := range []byte(s) {
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || strings.ContainsRune("-_.~", rune(c)) {
+			b.WriteByte(c)
+		} else {
+			b.WriteString("%" + strings.ToUpper(hex.EncodeToString([]byte{c})))
+		}
+	}
+	return b.String()
+}
+
 func strconvItoa(i int) string { return strconv.Itoa(i) }
 
 // used by footnote IDs etc.

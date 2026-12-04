@@ -1,0 +1,3 @@
+First((same)) and second((different)).
+
+Third((same)) again.

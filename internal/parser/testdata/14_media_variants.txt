@@ -1,0 +1,3 @@
+{{image.png?nolink|Plain}} and {{wiki:dokuwiki-128.png?200|Resized}}.
+
+{{image.png?left|Left}} {{image.png?right|Right}} {{image.png?center|Center}}.

@@ -454,8 +454,10 @@ func (r *xhtmlRenderer) internalLink(id, name string) string {
 func (r *xhtmlRenderer) externalLink(rawURL, name string) string {
 	if name == "" {
 		name = hsc(rawURL)
-	} else {
+	} else if strings.ContainsAny(name, "*/_'[<") {
 		name = renderInlineText(r, name)
+	} else {
+		name = hsc(name)
 	}
 	scheme := strings.ToLower(strings.SplitN(rawURL, "://", 2)[0])
 	if !allowedScheme(scheme) {
@@ -534,6 +536,18 @@ func (r *xhtmlRenderer) emailLink(address, name string) string {
 	}
 	return r.formatLink(linkDef{
 		url: "mailto:" + href, class: class, title: obfuscated, name: name,
+	})
+}
+
+func (r *xhtmlRenderer) windowsShareLink(url, name string) string {
+	if name == "" {
+		name = hsc(url)
+	} else {
+		name = hsc(name)
+	}
+	href := "file:///" + strings.ReplaceAll(url, `\`, "/")
+	return r.formatLink(linkDef{
+		url: href, class: "windows", title: hsc(url), name: name,
 	})
 }
 
@@ -652,9 +666,29 @@ func (r *xhtmlRenderer) resolveInterWiki(shortcut, reference string, exists *boo
 		*exists = r.pageExists(reference)
 		*hasExists = true
 	}
-	u := strings.ReplaceAll(tmpl, "{NAME}", url.PathEscape(reference))
-	u = strings.ReplaceAll(u, "{URL}", url.QueryEscape(reference))
-	return u
+	// Split off a trailing hash anchor before placeholder substitution.
+	var hash string
+	if h := strings.LastIndex(reference, "#"); h >= 0 {
+		hash = reference[h:]
+		reference = reference[:h]
+	}
+	encoded := make([]rune, 0, len(reference))
+	for _, c := range reference {
+		if strings.ContainsRune(`[\]^`+"`"+`{|}#%`, c) {
+			encoded = append(encoded, []rune(url.QueryEscape(string(c)))...)
+		} else {
+			encoded = append(encoded, c)
+		}
+	}
+	name := string(encoded)
+	u := tmpl
+	if strings.ContainsAny(tmpl, "{}") {
+		u = strings.ReplaceAll(u, "{NAME}", name)
+		u = strings.ReplaceAll(u, "{URL}", url.QueryEscape(reference))
+	} else {
+		u += rawURLEncode(reference)
+	}
+	return u + hash
 }
 
 func (r *xhtmlRenderer) simpleTitle(id string) string {

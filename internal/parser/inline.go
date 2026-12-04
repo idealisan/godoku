@@ -15,12 +15,14 @@ var (
 	reEmail         = regexp.MustCompile(`<[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}>`)
 	reNowiki        = regexp.MustCompile(`(?s)<nowiki>(.*?)</nowiki>`)
 	reNowikiAlt     = regexp.MustCompile(`(?s)%%(.*?)%%`)
-	reLinebreak     = regexp.MustCompile(`\x5C{2}[ \t]?`)
+	reLinebreak     = regexp.MustCompile(`\x5C{2}`)
+	reWindowsShare  = regexp.MustCompile(`^\\\\[A-Za-z0-9_]+(?:\\[A-Za-z0-9_\-]+)+`)
 	reExternal      = regexp.MustCompile(`(?i)\b(?:https?|ftp|ftps)://[^\s<>"'\[\]{}|\\^]+`)
 	reWWW           = regexp.MustCompile(`(?i)\bwww\.[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?:/[^\s<>"'\[\]{}|\\^]*)?`)
 	reFootnoteOpen  = regexp.MustCompile(`\(\(`)
 	reFootnoteClose = regexp.MustCompile(`\)\)`)
 	reDim           = regexp.MustCompile(`^(\d+)x(\d+)$`)
+	reWidthOnly     = regexp.MustCompile(`^\d+$`)
 	reLinkClass     = regexp.MustCompile(`\[\[([^\]|]+)(?:\|([^\]]*))?\]\]`)
 )
 
@@ -104,6 +106,17 @@ func (p *inlineParser) parseInline(s string, base int) []instruction {
 		}
 
 		matched := false
+		// Inline code spans: <code>...</code> (PHP Code mode, UNMATCHED state).
+		if strings.HasPrefix(s[i:], "<code>") {
+			if end := strings.Index(s[i+6:], "</code>"); end >= 0 {
+				flush(i)
+				out = append(out, call("code", base+i, s[i+6:i+6+end]))
+				i += 6 + end + len("</code>")
+				cdataStart = i
+				continue
+			}
+		}
+
 		// Protected unformatted text.
 		if m := reNowiki.FindStringSubmatchIndex(s[i:]); m != nil && m[0] == 0 {
 			flush(i)
@@ -189,13 +202,29 @@ func (p *inlineParser) parseInline(s string, base int) []instruction {
 			continue
 		}
 
-		// Forced line break.
-		if m := reLinebreak.FindStringIndex(s[i:]); m != nil && m[0] == 0 {
+		// Windows network share links (sort 350, before linebreak).
+		if m := reWindowsShare.FindStringIndex(s[i:]); m != nil && m[0] == 0 {
+			match := s[i : i+m[1]]
 			flush(i)
-			out = append(out, call("linebreak", base+i))
+			out = append(out, call("windowssharelink", base+i, match))
 			i += m[1]
 			cdataStart = i
 			continue
+		}
+
+		// Forced line break.
+		if m := reLinebreak.FindStringIndex(s[i:]); m != nil && m[0] == 0 {
+			after := i + m[1]
+			if after == len(s) || after < len(s) && (s[after] == ' ' || s[after] == '\t') {
+				flush(i)
+				out = append(out, call("linebreak", base+i))
+				i = after
+				if i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+					i++
+				}
+				cdataStart = i
+				continue
+			}
 		}
 
 		// Bare external URLs and www URLs.
@@ -212,7 +241,7 @@ func (p *inlineParser) parseInline(s string, base int) []instruction {
 			match := s[i : i+m[1]]
 			trimmed := trimTrailingPunct(match)
 			flush(i)
-			out = append(out, call("externallink", base+i, "http://"+trimmed, nil))
+			out = append(out, call("externallink", base+i, "http://"+trimmed, trimmed))
 			i += len(trimmed)
 			cdataStart = i
 			continue
@@ -252,6 +281,22 @@ func (p *inlineParser) parseInline(s string, base int) []instruction {
 			continue
 		}
 
+		// Acronyms from conf/acronyms.conf.
+		if p.r != nil && p.r.cfg.Acronyms != nil && (i == 0 || !isWordByte(s[i-1])) {
+			end := i
+			for end < len(s) && isWordByte(s[end]) {
+				end++
+			}
+			word := s[i:end]
+			if _, ok := p.r.cfg.Acronyms[word]; ok && end > i {
+				flush(i)
+				out = append(out, call("acronym", base+i, word))
+				i = end
+				cdataStart = i
+				continue
+			}
+		}
+
 		i++
 	}
 	// Unclosed formatting modes are dropped by the lexer (no close call).
@@ -260,6 +305,10 @@ func (p *inlineParser) parseInline(s string, base int) []instruction {
 }
 
 func isSpaceByte(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+func isWordByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '?'
+}
 
 func isBoundary(b byte) bool {
 	return isSpaceByte(b) || strings.ContainsRune("([{<\"'", rune(b))
@@ -287,6 +336,8 @@ func (p *inlineParser) classifyLink(match string, pos int) []instruction {
 	case strings.Contains(target, ">"):
 		wiki, uri, _ := strings.Cut(target, ">")
 		return []instruction{call("interwikilink", pos, match, name, wiki, uri)}
+	case strings.HasPrefix(target, `\\`):
+		return []instruction{call("windowssharelink", pos, target, name)}
 	case isEmail(target):
 		return []instruction{call("emaillink", pos, target, name)}
 	default:
@@ -326,8 +377,13 @@ func (p *inlineParser) parseMedia(match string, pos int) []instruction {
 			m := reDim.FindStringSubmatch(query)
 			width, height = m[1], m[2]
 		}
+		if reWidthOnly.MatchString(query) {
+			width = query
+		}
 		for _, part := range strings.Split(query, "&") {
 			switch {
+			case part == "left" || part == "right" || part == "center":
+				align = part
 			case strings.HasPrefix(part, "w="):
 				width = strings.TrimPrefix(part, "w=")
 			case strings.HasPrefix(part, "h="):

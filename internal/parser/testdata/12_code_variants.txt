@@ -1,0 +1,12 @@
+<code>
+$foo = 'bar';
+</code>
+
+<file myfile.go>
+package main
+</file>
+
+  indented one
+  indented two
+
+  * list item with <code>inline</code> code

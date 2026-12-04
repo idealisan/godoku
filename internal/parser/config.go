@@ -49,6 +49,7 @@ func DefaultConfig() Config {
 		PageID:          "test:page",
 		MediaSalt:       "test",
 		Interwiki:       defaultInterwiki(),
+		Acronyms:        defaultAcronyms(),
 		MaxSectionLevel: 3,
 		RelNofollow:     true,
 		ExistingMedia: map[string]bool{
@@ -59,7 +60,7 @@ func DefaultConfig() Config {
 
 func defaultInterwiki() map[string]string {
 	return map[string]string{
-		"doku":       "https://www.dokuwiki.org/{NAME}",
+		"doku":       "https://www.dokuwiki.org/",
 		"wiki":       "https://en.wikipedia.org/wiki/{NAME}",
 		"this":       "{NAME}",
 		"php":        "https://www.php.net/{NAME}",
@@ -72,5 +73,23 @@ func defaultInterwiki() map[string]string {
 		"sb":         "https://www.splitbrain.org/go/{NAME}",
 		"metawiki":   "https://meta.wikimedia.org/wiki/{NAME}",
 		"wiktionary": "https://en.wiktionary.org/wiki/{NAME}",
+	}
+}
+
+// defaultAcronyms mirrors conf/acronyms.conf entries used by the bundled
+// wiki pages.
+func defaultAcronyms() map[string]string {
+	return map[string]string{
+		"HTML": "HyperText Markup Language",
+		"URL":  "Uniform Resource Locator",
+		"URI":  "Uniform Resource Identifier",
+		"API":  "Application Programming Interface",
+		"CSS":  "Cascading Style Sheets",
+		"FAQ":  "Frequently Asked Questions",
+		"RFC":  "Request for Comments",
+		"TOC":  "Table of Contents",
+		"ACL":  "Access Control List",
+		"GUI":  "Graphical User Interface",
+		"OS":   "Operating System",
 	}
 }

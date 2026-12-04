@@ -1,0 +1,6 @@
+^  Head  ^  H2  ^
+|  left  |   right   |
+|  a  |  b  |
+
+^ h1 ^ h2 ^
+|  c  |  d  |

@@ -1,0 +1,10 @@
+  - first
+    - nested
+      - deep
+  - second
+
+  * bullet
+    * nested bullet
+
+  - mixed marker parent
+    * child bullet

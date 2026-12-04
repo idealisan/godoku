@@ -10,7 +10,7 @@ var (
 	reHR        = regexp.MustCompile(`^[ \t]*-{4,}[ \t]*$`)
 	reQuote     = regexp.MustCompile(`^>`)
 	reCodeOpen  = regexp.MustCompile(`^<code(?:\s+([^\s>]+))?\s*>`)
-	reFileOpen  = regexp.MustCompile(`^<file(?:\s+([^\s>]+))?\s*>`)
+	reFileOpen  = regexp.MustCompile(`^<file(?:\s+([^\s>]+))?(?:\s+([^\s>]+))?\s*>`)
 	reCodeClose = regexp.MustCompile(`</code>`)
 	reFileClose = regexp.MustCompile(`</file>`)
 	reListItem  = regexp.MustCompile(`^( {2,}|\t+)([\-\*])(.*)$`)
@@ -180,6 +180,8 @@ func dispatchOne(r *xhtmlRenderer, c instruction) {
 		r.doc.WriteString(r.interwikiLink(c.stringArg(0), c.stringArg(1), c.stringArg(2), c.stringArg(3)))
 	case "emaillink":
 		r.doc.WriteString(r.emailLink(c.stringArg(0), c.stringArg(1)))
+	case "windowssharelink":
+		r.doc.WriteString(r.windowsShareLink(c.stringArg(0), c.stringArg(1)))
 	case "internalmedia":
 		r.doc.WriteString(r.media(c.stringArg(0), c.stringArg(1), c.stringArg(2), c.stringArg(3), c.stringArg(4), c.stringArg(5), c.stringArg(6)))
 	case "externalmedia":
@@ -329,7 +331,7 @@ func (p *Parser) parseBlocks(src string, ip *inlineParser) []instruction {
 				body.WriteString(strings.SplitN(lines[i].text, "</file>", 2)[0])
 				i++
 			}
-			out = append(out, call("file", ln.pos, body.String(), m[1]))
+			out = append(out, call("file", ln.pos, body.String(), m[1], m[2]))
 			continue
 		}
 
@@ -420,9 +422,10 @@ func leadingEquals(s string) int {
 
 func (p *Parser) parseList(lines []line, start int, out *[]instruction, ip *inlineParser) int {
 	type item struct {
-		level int
-		text  string
-		pos   int
+		level   int
+		text    string
+		pos     int
+		ordered bool
 	}
 	var items []item
 	i := start
@@ -438,15 +441,16 @@ func (p *Parser) parseList(lines []line, start int, out *[]instruction, ip *inli
 		} else {
 			level = len(indent) / 2
 		}
-		items = append(items, item{level: level, text: m[3], pos: lines[i].pos + len(indent) + 1})
+		items = append(items, item{level: level, text: m[3], pos: lines[i].pos + len(indent) + 1, ordered: m[2] == "-"})
 		i++
 	}
 
-	var emit func(items []item, depth int, ordered bool)
-	emit = func(items []item, depth int, ordered bool) {
+	var emit func(items []item, depth int)
+	emit = func(items []item, depth int) {
 		if len(items) == 0 {
 			return
 		}
+		ordered := items[0].ordered
 		if ordered {
 			*out = append(*out, call("listo_open", items[0].pos))
 		} else {
@@ -464,7 +468,7 @@ func (p *Parser) parseList(lines []line, start int, out *[]instruction, ip *inli
 				for end < len(items) && items[end].level > it.level {
 					end++
 				}
-				emit(items[j+1:end], it.level+1, ordered)
+				emit(items[j+1:end], it.level+1)
 				j = end - 1
 			}
 			*out = append(*out, call("listitem_close", it.pos))
@@ -477,12 +481,7 @@ func (p *Parser) parseList(lines []line, start int, out *[]instruction, ip *inli
 	}
 
 	// Group by list type at depth 1.
-	ordered := strings.Contains(items[0].text, "")
-	_ = ordered
-	// Determine marker from the first item source line.
-	firstMarker := lines[start].text[len(reListItem.FindStringSubmatch(lines[start].text)[1])]
-	ordered = firstMarker == '-'
-	emit(items, 1, ordered)
+	emit(items, 1)
 	return i
 }
 
@@ -492,6 +491,7 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 		text   string
 		header bool
 		pos    int
+		align  string
 	}, 0)
 	for i < len(lines) && reTableRow.MatchString(lines[i].text) {
 		lineText := lines[i].text
@@ -499,6 +499,7 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 			text   string
 			header bool
 			pos    int
+			align  string
 		}
 		j := 0
 		for j < len(lineText) {
@@ -517,11 +518,25 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 			if cellText == "" && j == len(lineText) && len(cells) > 0 {
 				break
 			}
+			align := ""
+			leading := len(cellText) - len(strings.TrimLeft(cellText, " "))
+			trailing := len(cellText) - len(strings.TrimRight(cellText, " "))
+			if leading >= 2 {
+				align = "right"
+			}
+			if trailing >= 2 {
+				if align == "right" && strings.TrimSpace(cellText) != "" {
+					align = "center"
+				} else {
+					align = "left"
+				}
+			}
 			cells = append(cells, struct {
 				text   string
 				header bool
 				pos    int
-			}{text: cellText, header: marker == '^', pos: lines[i].pos + cellStart})
+				align  string
+			}{text: cellText, header: marker == '^', pos: lines[i].pos + cellStart, align: align})
 		}
 		if len(cells) == 0 {
 			break
@@ -546,7 +561,7 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 		for _, row := range rows[:headerCount] {
 			*out = append(*out, call("tablerow_open", startPos))
 			for _, cell := range row {
-				*out = append(*out, call("tableheader_open", startPos, 1, nil, 1))
+				*out = append(*out, call("tableheader_open", startPos, 1, cell.align, 1))
 				*out = append(*out, ip.parseInline(cell.text, cell.pos)...)
 				*out = append(*out, call("tableheader_close", cell.pos))
 			}
@@ -565,7 +580,7 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 					openName = "tableheader_open"
 					closeName = "tableheader_close"
 				}
-				*out = append(*out, call(openName, cell.pos, 1, nil, 1))
+				*out = append(*out, call(openName, cell.pos, 1, cell.align, 1))
 				*out = append(*out, ip.parseInline(cell.text, cell.pos)...)
 				*out = append(*out, call(closeName, cell.pos))
 			}
