@@ -1,68 +1,63 @@
 package api
 
 import (
-	"bytes"
-	"encoding/json"
+
+
+	"github.com/idealisan/godoku/internal/phpcompat"
 )
 
 // jsonResponseBytes builds a JSON-RPC response with the exact key order PHP's
 // json_encode produces: id, jsonrpc, version, then result/error.
 func jsonResponseBytes(version float64, id Value, hasID, hasJSONRPC bool, jsonrpc string, hasVersion bool, versionStr string, result Value, err error) []byte {
-	var buf bytes.Buffer
-	buf.WriteByte('{')
-	first := true
-	addRaw := func(key string, raw []byte) {
-		if !first {
-			buf.WriteByte(',')
-		}
-		first = false
-		k, _ := json.Marshal(key)
-		buf.Write(k)
-		buf.WriteByte(':')
-		buf.Write(raw)
+	// An ordered map is used because phpcompat.EncodeJSON honours the
+	// "\x00order" key to preserve PHP's associative-array insertion order.
+	obj := make(map[string]any)
+	order := make([]string, 0, 5)
+	add := func(key string, value any) {
+		order = append(order, key)
+		obj[key] = value
 	}
 	if hasID {
-		b, _ := json.Marshal(id)
-		addRaw("id", b)
+		add("id", id.toInterface())
 	}
 	if hasJSONRPC {
-		b, _ := json.Marshal(jsonrpc)
-		addRaw("jsonrpc", b)
+		add("jsonrpc", jsonrpc)
 	}
 	if hasVersion {
-		b, _ := json.Marshal(versionStr)
-		addRaw("version", b)
+		add("version", versionStr)
 	}
 	if err != nil {
-		code := 1
+		code := errorCode(err)
 		message := err.Error()
-		if re, ok := err.(*RemoteError); ok {
-			code = re.Code
-			message = re.Message
-		}
-		if ae, ok := err.(*AccessDeniedError); ok {
-			code = ae.Code
-			message = ae.Message
-		}
-		var obj bytes.Buffer
-		obj.WriteString(`{"code":`)
-		obj.WriteString(intString(int64(code)))
-		obj.WriteString(`,"message":`)
-		m, _ := json.Marshal(message)
-		obj.Write(m)
-		obj.WriteByte('}')
-		addRaw("error", obj.Bytes())
+		add("error", map[string]any{
+			"code": code, "message": message, "\x00order": []string{"code", "message"},
+		})
 	} else {
-		b, _ := json.Marshal(result)
-		addRaw("result", b)
+		add("result", result.toInterface())
 		if version > 0 && version < 2 {
-			addRaw("error", []byte("null"))
+			add("error", nil)
 		} else if version < 1 {
-			addRaw("error", []byte(`{"code":0,"message":"success"}`))
+			add("error", map[string]any{
+				"code": 0, "message": "success", "\x00order": []string{"code", "message"},
+			})
 		}
 	}
-	buf.WriteByte('}')
-	return buf.Bytes()
+	obj["\x00order"] = order
+	b, _ := phpcompat.EncodeJSON(obj)
+	return b
+}
+
+// jsonErrorBytes emits the entry script's returnError() shape: only the
+// error member (no id/jsonrpc/version), matching PHP byte for byte.
+func jsonErrorBytes(code int, message string) []byte {
+	obj := map[string]any{
+		"error": map[string]any{
+			"code": code, "message": message, "\x00order": []string{"code", "message"},
+		},
+		"\x00order": []string{"error"},
+	}
+	b, _ := phpcompat.EncodeJSON(obj)
+	return b
 }
 
 func intString(i int64) string {

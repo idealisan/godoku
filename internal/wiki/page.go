@@ -42,9 +42,11 @@ type Revision struct {
 	Rev  int64
 	Time int64
 	User string
+	IP   string
 	Sum  string
 	Size int64
 	Type string // 'C' create, 'E' edit, 'D' delete, 'R' revert
+	Text string // archived source for this revision (empty when unavailable)
 }
 
 // MediaInfo describes a media file.

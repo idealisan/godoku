@@ -36,11 +36,19 @@ type xmlCall struct {
 	Params []Value
 }
 
+// ixrElementLimit mirrors IXR\Message\Message::parse(): requests with more
+// than 2*30000 '<' characters are rejected before XML parsing. This bounds
+// memory use for deeply nested payloads.
+const ixrElementLimit = 30000
+
 // parseXMLCall parses the XML-RPC request like IXR\Message\Message::parse().
 func parseXMLCall(r io.Reader) (xmlCall, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return xmlCall{}, err
+	}
+	if 2*ixrElementLimit < strings.Count(string(data), "<") {
+		return xmlCall{}, &XMLRPCError{faultParseError, "parse error. not well formed"}
 	}
 	var doc struct {
 		XMLName xml.Name `xml:"methodCall"`

@@ -598,3 +598,6 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 	*out = append(*out, call("table_close", endPos, endPos))
 	return i
 }
+
+// Config returns a copy of the parser configuration.
+func (p *Parser) Config() Config { return p.cfg }

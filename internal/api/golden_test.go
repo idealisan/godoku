@@ -28,7 +28,7 @@ func testServer(t *testing.T) *Server {
 	cfg.RemoteUser = ""
 	store := newMemStore()
 	_ = store.WritePage(context.Background(), wiki.PageID("wiki:syntax"),
-		"==== Heading ====\nText with <tag> & \"quotes\"", wiki.PageEdit{})
+		"==== Heading ====\nText with <tag> & \"quotes\"", wiki.PageEdit{Timestamp: 1796396797})
 	return &Server{Config: cfg, Store: store}
 }
 
@@ -188,6 +188,6 @@ func fixtureBody(t *testing.T, name string) string {
 
 type staticRenderer string
 
-func (r staticRenderer) Render(_ context.Context, _ wiki.PageID, _ string) (string, error) {
-	return string(r), nil
+func (r staticRenderer) Render(_ context.Context, _ wiki.RenderContext, _ string) (wiki.RenderedPage, error) {
+	return wiki.RenderedPage{Body: string(r)}, nil
 }
