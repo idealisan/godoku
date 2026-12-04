@@ -14,9 +14,52 @@ type Page struct {
 
 // Metadata mirrors the data/meta/<id>.meta file structure.
 type Metadata struct {
-	Title    string
-	Date     int64
-	User     string
-	Summary  string
-	Revision int64
+	Title       string
+	Date        int64
+	Created     int64
+	User        string
+	Creator     string
+	Summary     string
+	LastChange  int64
+	Revision    int64
+	Description string
+}
+
+// PageInfo is the file-backed metadata DokuWiki exposes for a page. It is
+// returned by Store.PageInfo in one snapshot to avoid TOCTOU races.
+type PageInfo struct {
+	ID         PageID
+	Exists     bool
+	ModTime    int64 // unix seconds (filemtime / changelog revision)
+	Revision   int64 // latest changelog revision, 0 when unknown
+	Size       int64 // bytes
+	Permission int   // ACL level, 8 = full access when ACL disabled
+	Locked     bool
+}
+
+// Revision describes one attic entry.
+type Revision struct {
+	Rev  int64
+	Time int64
+	User string
+	Sum  string
+	Size int64
+	Type string // 'C' create, 'E' edit, 'D' delete, 'R' revert
+}
+
+// MediaInfo describes a media file.
+type MediaInfo struct {
+	ID      string
+	Exists  bool
+	ModTime int64
+	Size    int64
+	IsImage bool
+	Mime    string
+}
+
+// Principal is the authenticated user context for ACL checks.
+type Principal struct {
+	User   string
+	Groups []string
+	Admin  bool
 }
