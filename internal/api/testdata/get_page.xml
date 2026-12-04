@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<methodResponse>
+  <params>
+    <param>
+      <value>
+      <string>==== Heading ====
+Text with &lt;tag&gt; &amp; &quot;quotes&quot;</string>
+      </value>
+    </param>
+  </params>
+</methodResponse>

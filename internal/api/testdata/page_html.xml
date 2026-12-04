@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<methodResponse>
+  <params>
+    <param>
+      <value>
+      <string>
+&lt;h3 class=&quot;sectionedit1&quot; id=&quot;heading&quot;&gt;Heading&lt;/h3&gt;
+&lt;div class=&quot;level3&quot;&gt;
+
+&lt;p&gt;
+Text
+&lt;/p&gt;
+
+&lt;/div&gt;
+</string>
+      </value>
+    </param>
+  </params>
+</methodResponse>
