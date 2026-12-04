@@ -46,7 +46,7 @@ func TestStackServesWelcomePage(t *testing.T) {
 	})
 	renderer := &ParserRenderer{Parser: p, WithTOC: true}
 	h, err := web.NewHandler(web.Config{
-		Store:     &WebStore{Store: store, DataDir: dataDir},
+		Store:     store,
 		Renderer:  renderer,
 		BasePath:  "/",
 		Title:     "DokuWiki",

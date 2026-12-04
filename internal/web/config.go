@@ -6,23 +6,34 @@ package web
 import (
 	"net/http"
 	"time"
+
+	"github.com/idealisan/godoku/internal/storage"
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 // Config configures a Handler.
 type Config struct {
-	// Store loads and checks wiki pages. Required.
-	Store PageStore
+	// Store loads and stores wiki pages. Required. The full wiki.Store is used
+	// so all actions (recent, revisions, search, edit, …) can share one
+	// implementation; callers that only need page views can wrap a partial
+	// implementation with an adapter.
+	Store wiki.Store
 	// Renderer renders wiki markup into XHTML. Required.
-	Renderer PageRenderer
+	Renderer wiki.Renderer
 
-	// AssetsDir is the root of the static assets served under /lib/. When
-	// empty, assets are served from the "assets" directory embedded in the
-	// package (or from testdata/assets during tests). It must contain the
-	// usual DokuWiki layout: lib/tpl/dokuwiki, lib/scripts, lib/images.
+	// AssetsDir is the root of a DokuWiki installation (containing lib/).
+	// When empty, the complete lib/ tree embedded in the package is used.
+	// It must contain lib/tpl/dokuwiki, lib/scripts and lib/images.
 	AssetsDir string
 
 	// BasePath is the URL prefix of the wiki, e.g. "/" (default) or "/wiki/".
 	BasePath string
+	// BaseURL is the absolute URL corresponding to BasePath. When empty it is
+	// derived from the incoming request (scheme/host + BasePath).
+	BaseURL string
+	// SiteURL is the absolute URL of the wiki root, used for canonical URLs
+	// on the start page. When empty it equals BaseURL.
+	SiteURL string
 
 	// Site config values. Defaults match conf/dokuwiki.php of the reference.
 	Title     string // default "DokuWiki"
@@ -34,14 +45,25 @@ type Config struct {
 	Sidebar   string // default "sidebar"
 	// ThemeColor is emitted in the theme-color meta tag. Default "#008800".
 	ThemeColor string
-	// TCSSeed, TJQuerySeed are the tseed values used in CSS/JS URLs. If
-	// empty, deterministic placeholders are used; see KNOWN_GAPS.md.
+	// License is the DokuWiki license id (default "cc-by-nc-sa").
+	License string
+	// UseHeading: 0 = page ids in navigation/titles, 1 = first page heading.
+	UseHeading int
+	// IndexDelay is the minimum age of a page before robots are allowed to
+	// index it. Default is five days, as in conf/dokuwiki.php.
+	IndexDelay time.Duration
+	// TCSSeed, TJQuerySeed override the MD5 cache keys used in CSS/JS URLs.
+	// When empty they are computed from the file mtimes of the active assets
+	// (matching PHP's tpl_metaheaders()). Tests can set them explicitly.
 	TCSSeed     string
 	TJQuerySeed string
 
-	// CSSVersion is used in the inline script that replaces the no-js class.
-	// Leave empty to use a fixed default.
+	// JSInfo holds extra fields injected into the JSINFO object.
 	JSInfo map[string]any
+
+	// IDConfig mirrors $conf['sepchar'], ['useslash'], ['deaccent'] and
+	// ['fnencode'] for cleanID() and file path resolution.
+	IDConfig storage.IDConfig
 
 	// Now is used for volatile fields (taskrunner timestamp and date
 	// formatting); tests override it to make output deterministic.
@@ -49,28 +71,4 @@ type Config struct {
 
 	// HandlerError is called on internal errors. Optional.
 	HandlerError func(http.ResponseWriter, *http.Request, error)
-}
-
-// PageStore is the subset of wiki.Store needed by the web handler. Defining
-// it locally avoids a hard dependency on internal/storage.
-type PageStore interface {
-	ReadPage(pageID string) (text string, modTime time.Time, found bool, err error)
-	PageExists(pageID string) (bool, error)
-}
-
-// PageRenderer converts wiki markup to the XHTML fragment that DokuWiki's
-// tpl_content() emits. The returned PageHTML can include a TOC and section
-// edit buttons; see ParsePageHTML.
-type PageRenderer interface {
-	RenderPage(pageID, text string, modTime time.Time) (PageHTML, error)
-}
-
-// PageHTML is the rendered body of a wiki page, split into the pieces the
-// template needs to place into the page.
-type PageHTML struct {
-	// TOC is the nested list of headings (already rendered <ul class="toc">…).
-	TOC string
-	// Body is the XHTML between the section headers and the section edit
-	// buttons, exactly as rendered by DokuWiki's xhtml renderer.
-	Body string
 }

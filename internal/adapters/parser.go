@@ -1,63 +1,84 @@
+// Package adapters bridges the independently developed layers (storage,
+// parser, web, api) so they can be wired together by cmd/godoku.
 package adapters
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
 	"html"
+	"sort"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/idealisan/godoku/internal/parser"
-	"github.com/idealisan/godoku/internal/web"
+	"github.com/idealisan/godoku/internal/phpcompat"
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
-// ParserRenderer adapts a *parser.Parser to the renderer hooks consumed by
-// both internal/web (PageRenderer) and internal/api (Renderer).
+// ParserRenderer adapts *parser.Parser to wiki.Renderer.
 //
-// The parser emits the wiki body XHTML and the TOC as metadata. DokuWiki's
-// tpl_content() emits the TOC wrapper followed by the body as one string, so
-// RenderPage concatenates them here. The TOC markup mirrors inc/html.php's
-// html_TOC()/html_buildlist() byte-for-byte.
+// DokuWiki's tpl_content() emits the TOC wrapper followed by the body as one
+// string, so Render concatenates them here. The parser currently emits
+// section-edit placeholders as HTML comments; Render converts them to the
+// real <div class="secedit …"><form> buttons PHP emits.
 type ParserRenderer struct {
 	Parser *parser.Parser
 
-	// TOCLabel is the <h3 class="toggle"> text. Defaults to "Table of Contents".
 	TOCLabel string
+	WithTOC  bool
 
-	// WithTOC controls whether RenderPage prepends the TOC wrapper. When false
-	// the raw parser body is returned (useful for API getPageHTML, which PHP
-	// returns without the outer TOC wrapper).
-	WithTOC bool
+	// SectionRevision is the page modification time used in section edit
+	// forms. Set it per request before Render, or leave it at zero to emit
+	// rev="0".
+	SectionRevision int64
 }
 
-var (
-	_ web.PageRenderer = (*ParserRenderer)(nil)
-	_ apiRenderer      = (*ParserRenderer)(nil)
-)
+var _ wiki.Renderer = (*ParserRenderer)(nil)
 
-// apiRenderer is a local copy of api.Renderer's method set, used for the
-// compile-time assertion above without importing internal/api (which would
-// create an adapters -> api dependency; the real assignment happens in cmd).
-type apiRenderer interface {
-	Render(ctx context.Context, id wiki.PageID, text string) (string, error)
-}
+// SetSectionRevision is called by the web handler with the page's mtime so
+// section edit buttons can carry the correct rev value.
+func (r *ParserRenderer) SetSectionRevision(rev int64) { r.SectionRevision = rev }
 
-// Render implements api.Renderer: return the parser body for the API's
-// dokuwiki.getPageHTML method.
-func (r *ParserRenderer) Render(_ context.Context, _ wiki.PageID, text string) (string, error) {
-	body, _ := r.Parser.Render(text)
-	return body, nil
-}
-
-// RenderPage implements web.PageRenderer.
-func (r *ParserRenderer) RenderPage(_ string, text string, _ time.Time) (web.PageHTML, error) {
-	body, info := r.Parser.Render(text)
-	if !r.WithTOC || len(info.TOC) == 0 {
-		return web.PageHTML{Body: body}, nil
+// Render implements wiki.Renderer.
+func (r *ParserRenderer) Render(_ context.Context, rc wiki.RenderContext, text string) (wiki.RenderedPage, error) {
+	cfg := r.Parser.Config()
+	cfg.BaseURL = rc.BaseURL
+	cfg.SiteURL = rc.SiteURL
+	cfg.PageID = string(rc.PageID)
+	cfg.MediaSalt = rc.MediaSalt
+	// PHP's default installation does not load conf/acronyms.conf unless the
+	// site enables it; caller-provided maps are still honoured.
+	if cfg.Acronyms != nil {
+		cfg.Acronyms = nil
 	}
-	toc := buildTOC(info.TOC, r.tocLabel())
-	return web.PageHTML{TOC: toc, Body: toc + body}, nil
+	cfg.PageExists = func(id string) bool {
+		if rc.PageExists == nil {
+			return false
+		}
+		return rc.PageExists(wiki.PageID(id))
+	}
+	r.Parser.SetConfig(cfg)
+
+	body, info := r.Parser.Render(text)
+	page := wiki.RenderedPage{Body: body}
+	if r.WithTOC && len(info.TOC) > 0 {
+		toc := buildTOC(info.TOC, r.tocLabel())
+		page.TOC = toc
+		// PHP's tpl_content() emits the TOC with this exact indentation
+		// after the "wikipage start" marker.
+		page.Body = "\n                    " + toc + body
+	}
+	page.Body = r.expandSectionEdits(page.Body, rc)
+	return page, nil
+}
+
+// APIRenderer adapts ParserRenderer to api.Renderer's Render(ctx, id, text)
+// signature, which differs from wiki.Renderer's Render(ctx, rc, text).
+type APIRenderer struct{ Renderer *ParserRenderer }
+
+func (r *APIRenderer) Render(_ context.Context, _ wiki.PageID, text string) (string, error) {
+	body, _ := r.Renderer.Parser.Render(text)
+	return body, nil
 }
 
 func (r *ParserRenderer) tocLabel() string {
@@ -67,8 +88,77 @@ func (r *ParserRenderer) tocLabel() string {
 	return "Table of Contents"
 }
 
-// buildTOC mirrors html_TOC() in inc/html.php, including the nested list
-// algorithm of html_buildlist() (forcewrapper=true, start level 1).
+// sectionEdit mirrors the JSON payload the parser embeds in EDIT comments.
+type sectionEdit struct {
+	Target          string `json:"target"`
+	Name            string `json:"name"`
+	Hid             string `json:"hid"`
+	CodeblockOffset *int   `json:"codeblockOffset,omitempty"`
+	SecID           int    `json:"secid"`
+	Range           string `json:"range,omitempty"`
+}
+
+// expandSectionEdits replaces every <!-- EDIT{...} --> comment with the
+// corresponding PHP section-edit button. The parser HTML-escapes the JSON
+// payload, so it is unescaped before decoding.
+func (r *ParserRenderer) expandSectionEdits(body string, rc wiki.RenderContext) string {
+	const prefix = "<!-- EDIT"
+	const suffix = " -->"
+	for {
+		start := strings.Index(body, prefix)
+		if start < 0 {
+			break
+		}
+		end := strings.Index(body[start:], suffix)
+		if end < 0 {
+			break
+		}
+		end += start + len(suffix)
+		payload := body[start+len(prefix) : end-len(suffix)]
+		payload = html.UnescapeString(payload)
+		var edit sectionEdit
+		if err := json.Unmarshal([]byte(payload), &edit); err != nil {
+			// Not an EDIT comment we understand: leave it untouched.
+			break
+		}
+		button := r.sectionEditButton(edit, rc)
+		body = body[:start] + button + body[end:]
+	}
+	return body
+}
+
+func (r *ParserRenderer) sectionEditButton(edit sectionEdit, rc wiki.RenderContext) string {
+	base := rc.BaseURL
+	if base == "" {
+		base = "/"
+	}
+	offset := 0
+	if edit.CodeblockOffset != nil {
+		offset = *edit.CodeblockOffset
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="secedit editbutton_section editbutton_`)
+	b.WriteString(strconv.Itoa(edit.SecID))
+	b.WriteString(`"><form class="button btn_secedit" method="post" action="`)
+	b.WriteString(phpcompat.Hsc(base + "doku.php"))
+	b.WriteString(`"><div class="no"><input type="hidden" name="do" value="edit" /><input type="hidden" name="rev" value="`)
+	b.WriteString(strconv.FormatInt(r.SectionRevision, 10))
+	b.WriteString(`" /><input type="hidden" name="summary" value="[`)
+	b.WriteString(phpcompat.Hsc(edit.Name))
+	b.WriteString(`] " /><input type="hidden" name="target" value="section" /><input type="hidden" name="hid" value="`)
+	b.WriteString(phpcompat.Hsc(edit.Hid))
+	b.WriteString(`" /><input type="hidden" name="codeblockOffset" value="`)
+	b.WriteString(strconv.Itoa(offset))
+	b.WriteString(`" /><input type="hidden" name="range" value="`)
+	b.WriteString(phpcompat.Hsc(edit.Range))
+	b.WriteString(`" /><input type="hidden" name="id" value="`)
+	b.WriteString(phpcompat.Hsc(string(rc.PageID)))
+	b.WriteString(`" /><button type="submit" title="`)
+	b.WriteString(phpcompat.Hsc(edit.Name))
+	b.WriteString(`">Edit</button></div></form></div>`)
+	return b.String()
+}
+
 func buildTOC(items []parser.TOCItem, label string) string {
 	if len(items) == 0 {
 		return ""
@@ -77,7 +167,7 @@ func buildTOC(items []parser.TOCItem, label string) string {
 	b.WriteString("<!-- TOC START -->\n")
 	b.WriteString("<div id=\"dw__toc\" class=\"dw__toc\">\n")
 	b.WriteString("<h3 class=\"toggle\">")
-	b.WriteString(html.EscapeString(label))
+	b.WriteString(htmlEscape(label))
 	b.WriteString("</h3>\n")
 	b.WriteString("<div>\n")
 	b.WriteString(buildTOCList(items))
@@ -112,9 +202,14 @@ func buildTOCList(items []parser.TOCItem) string {
 		case b.Len() > 0:
 			b.WriteString("</li>\n")
 		}
-		fmt.Fprintf(&b, "<li class=\"level%d\"><div class=\"li\">", it.Level)
-		fmt.Fprintf(&b, "<a href=\"#%s\">%s</a>", html.EscapeString(it.ID), html.EscapeString(it.Text))
-		b.WriteString("</div>")
+		b.WriteString(`<li class="level`)
+		b.WriteString(strconv.Itoa(it.Level))
+		b.WriteString(`"><div class="li">`)
+		b.WriteString(`<a href="#`)
+		b.WriteString(htmlEscape(it.ID))
+		b.WriteString(`">`)
+		b.WriteString(htmlEscape(it.Text))
+		b.WriteString(`</a></div>`)
 	}
 	b.WriteString("</li>\n")
 	for open > 0 {
@@ -122,4 +217,19 @@ func buildTOCList(items []parser.TOCItem) string {
 		open--
 	}
 	return "\n<ul class=\"toc\">\n" + b.String() + "</ul>\n"
+}
+
+func htmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#039;")
+	return r.Replace(s)
+}
+
+// sortedKeys is shared by TOC helpers when deterministic order matters.
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

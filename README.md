@@ -63,8 +63,13 @@ go run ./cmd/godoku \
   -addr :8080 \
   -data /path/to/dokuwiki/data \
   -start wiki:welcome \
+  -assets /path/to/dokuwiki   # 包含 lib/ 的 DokuWiki 根目录；留空使用内嵌资源 \
   -remote-user ''   # 留空以启用远程 API（PHP 默认 '!!not set!!' 为禁用）
 ```
+
+`-assets` 指向 DokuWiki 安装根目录（其中包含 `lib/tpl`、`lib/scripts`、
+`lib/images` 等）。留空时 Web 层使用 `internal/web/testdata/assets/lib`
+下嵌入的完整静态资源树，因此生产默认部署也能拿到 CSS/JS/图片。
 
 服务启动后：
 

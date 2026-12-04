@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 func jsonFixture(t *testing.T, name string) string {
@@ -85,7 +87,7 @@ func TestJSONRPCGolden(t *testing.T) {
 			// containing "page text"; match that here.
 			if tc.name == "v2_getpage" {
 				s.Store = newMemStore()
-				_ = s.Store.WritePage(t.Context(), "wiki:syntax", "page text")
+				_ = s.Store.WritePage(t.Context(), wiki.PageID("wiki:syntax"), "page text", wiki.PageEdit{})
 			}
 			rec := doJSON(t, s, tc.body, tc.path)
 			if rec.Code != tc.status {

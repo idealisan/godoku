@@ -416,7 +416,11 @@ func (r *xhtmlRenderer) internalLink(id, name string) string {
 		nameForTitle += "#" + hash
 	}
 	defaultName := r.simpleTitle(nameForTitle)
+	absolute := strings.HasPrefix(id, ":")
 	id = r.resolveID(id)
+	if absolute {
+		id = strings.TrimPrefix(r.cleanIDOriginal(nameForTitle), ":")
+	}
 	exists := r.pageExists(id)
 	isImage := false
 	if name == "" {
@@ -662,9 +666,10 @@ func (r *xhtmlRenderer) resolveInterWiki(shortcut, reference string, exists *boo
 	*hasExists = false
 	// Resolve relative namespace in reference when requested by "this".
 	if shortcut == "this" {
-		reference = r.resolveID(reference)
-		*exists = r.pageExists(reference)
-		*hasExists = true
+		// PHP's built-in "this" interwiki maps to a local doku.php URL.
+		tmpl = r.cfg.SiteURL + strings.ReplaceAll(reference, "&amp;", "&")
+		reference = ""
+		*hasExists = false
 	}
 	// Split off a trailing hash anchor before placeholder substitution.
 	var hash string
@@ -724,7 +729,23 @@ func (r *xhtmlRenderer) resolveID(id string) string {
 
 func (r *xhtmlRenderer) cleanID(id string) string { return cleanID(id, r.cfg) }
 
-func (r *xhtmlRenderer) pageExists(id string) bool { return false }
+// cleanIDOriginal cleans an ID but preserves a leading colon, which PHP uses
+// to mark root-relative internal links.
+func (r *xhtmlRenderer) cleanIDOriginal(id string) string {
+	absolute := strings.HasPrefix(id, ":")
+	cleaned := cleanID(id, r.cfg)
+	if absolute && cleaned != "" {
+		return ":" + cleaned
+	}
+	return cleaned
+}
+
+func (r *xhtmlRenderer) pageExists(id string) bool {
+	if r.cfg.PageExists != nil {
+		return r.cfg.PageExists(id)
+	}
+	return false
+}
 
 func (r *xhtmlRenderer) mediaExists(id string) bool {
 	if r.cfg.ExistingMedia != nil && r.cfg.ExistingMedia[id] {

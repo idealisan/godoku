@@ -2,7 +2,8 @@ package web
 
 import (
 	"fmt"
-	"sort"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -10,38 +11,42 @@ import (
 // templateModel carries the data needed to render the default dokuwiki
 // template's outer HTML.
 type templateModel struct {
-	cfg      Config
-	pageID   string
-	title    string
-	body     string
-	toc      string
-	exists   bool
-	modified time.Time
-	editor   string
-	filePath string
-	crumbs   []string
-	now      time.Time
-	cssSeed  string
-	jqSeed   string
+	cfg         Config
+	baseURL     string // absolute base URL (for canonical links)
+	siteURL     string // absolute wiki root (for the start page canonical link)
+	act         string // the cleaned action name (mode_xxx class)
+	pageID      string
+	title       string
+	body        string
+	exists      bool
+	hasSidebar  bool
+	showSidebar bool
+	sidebarBody string
+	modified    time.Time
+	editor      string
+	filePath    string
+	crumbs      []string
+	now         time.Time
+	cssSeed     string
+	jqSeed      string
+	messages    []templateMsg
 }
 
-const (
-	defaultCSSSeed = "00000000000000000000000000000000"
-	defaultJQSeed  = "00000000000000000000000000000000"
-)
+type templateMsg struct {
+	kind string // info, error, success, notify
+	text string
+}
 
 func (h *Handler) render(model templateModel) []byte {
 	var b strings.Builder
 	b.Grow(len(model.body) + 8000)
 
 	base := h.basePath()
-	q := func(s string) string { return hsc(s) }
-	wl := func(id, do string) string {
-		u := base + "doku.php?id=" + q(id)
-		if do != "" {
-			u += "&amp;do=" + q(do)
-		}
-		return u
+	q := hsc
+	wl := func(id, do string) string { return h.wl(id, do, "&amp;") }
+	act := model.act
+	if act == "" {
+		act = "show"
 	}
 
 	b.WriteString("<!DOCTYPE html>\n")
@@ -51,10 +56,14 @@ func (h *Handler) render(model templateModel) []byte {
 	// tpl_metaheaders() — order is significant, see inc/template.php.
 	fmt.Fprintf(&b, "    <meta name=\"generator\" content=\"DokuWiki\"/>\n")
 	fmt.Fprintf(&b, "<meta name=\"theme-color\" content=\"%s\"/>\n", q(model.cfg.ThemeColor))
+	// PHP: robots are index,follow only when the page is old enough and
+	// visible; newly edited pages are noindex,nofollow.
 	robots := "noindex,nofollow"
-	if model.exists {
-		robots = "noindex,nofollow" // indexdelay default keeps newly edited pages unindexed
-	} else {
+	if act == "show" && model.exists {
+		if time.Since(model.modified) >= model.cfg.IndexDelay {
+			robots = "index,follow"
+		}
+	} else if !model.exists {
 		robots = "noindex,follow"
 	}
 	fmt.Fprintf(&b, "<meta name=\"robots\" content=\"%s\"/>\n", robots)
@@ -68,38 +77,58 @@ func (h *Handler) render(model templateModel) []byte {
 	fmt.Fprintf(&b, "<link rel=\"edit\" title=\"Edit this page\" href=\"%s\"/>\n", wl(model.pageID, "edit"))
 	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/html\" title=\"Plain HTML\" href=\"%sdoku.php?do=export_xhtml&amp;id=%s\"/>\n", base, q(model.pageID))
 	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/plain\" title=\"Wiki Markup\" href=\"%sdoku.php?do=export_raw&amp;id=%s\"/>\n", base, q(model.pageID))
-	if model.exists {
-		fmt.Fprintf(&b, "<link rel=\"canonical\" href=\"http://127.0.0.1:8899/doku.php?id=%s\"/>\n", q(model.pageID))
+	if act == "show" && model.exists {
+		canonical := h.baseURL + "doku.php?id=" + wlEncode(model.pageID)
+		if model.pageID == model.cfg.StartPage {
+			canonical = model.siteURL
+		}
+		fmt.Fprintf(&b, "<link rel=\"canonical\" href=\"%s\"/>\n", q(canonical))
 	}
 	fmt.Fprintf(&b, "<link rel=\"stylesheet\" href=\"%slib/exe/css.php?t=%s&amp;tseed=%s\"/>\n", base, q(model.cfg.Template), q(model.cssSeed))
 
 	// Inline script: NS, JSINFO and the no-js -> js replacement.
 	ns := getNS(model.pageID)
 	fmt.Fprintf(&b, "<script >var NS='%s';", ns)
-	js := h.jsInfo(model)
+	js := h.jsInfo(model, act)
 	fmt.Fprintf(&b, "var JSINFO = %s;", js)
 	b.WriteString("(function(H){H.className=H.className.replace(/\\bno-js\\b/,'js')})(document.documentElement);</script>\n")
 	fmt.Fprintf(&b, "<script src=\"%slib/exe/jquery.php?tseed=%s\" defer=\"defer\"></script>\n", base, q(model.jqSeed))
 	fmt.Fprintf(&b, "<script src=\"%slib/exe/js.php?t=%s&amp;tseed=%s\" defer=\"defer\"></script>\n", base, q(model.cfg.Template), q(model.cssSeed))
 
-	b.WriteString("    <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\n")
-	fmt.Fprintf(&b, "    <link rel=\"shortcut icon\" href=\"%slib/tpl/%s/images/favicon.ico\" />\n", base, model.cfg.Template)
-	fmt.Fprintf(&b, "<link rel=\"apple-touch-icon\" href=\"%slib/tpl/%s/images/apple-touch-icon.png\" />\n", base, model.cfg.Template)
+	fmt.Fprintf(&b, "    <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\" />\n")
+	// tpl_favicon / tpl_includeFile: scanning order matches inc/template.php.
+	favicon := h.assetLookup("favicon.ico")
+	apple := h.assetLookup("apple-touch-icon.png")
+	fmt.Fprintf(&b, "    <link rel=\"shortcut icon\" href=\"%s\" />\n", favicon)
+	fmt.Fprintf(&b, "<link rel=\"apple-touch-icon\" href=\"%s\" />\n", apple)
 	b.WriteString("    </head>\n\n<body>\n")
 
 	// #dokuwiki__site / #dokuwiki__top — classes come from tpl_classes().
-	// The five spaces after tpl_dokuwiki are the three empty slots
-	// (loggedIn, home, ...) plus the showSidebar/hasSidebar slots.
-	classes := "dokuwiki mode_show tpl_" + model.cfg.Template + "     "
+	classes := "dokuwiki mode_" + act + " tpl_" + model.cfg.Template + " "
+	if model.showSidebar {
+		classes += "showSidebar "
+	} else {
+		classes += " "
+	}
+	if model.hasSidebar {
+		classes += "hasSidebar "
+	} else {
+		classes += " "
+	}
+	classes += "  "
 	if !model.exists {
-		classes = "dokuwiki mode_show tpl_" + model.cfg.Template + "  notFound   "
+		classes = "dokuwiki mode_" + act + " tpl_" + model.cfg.Template + "  notFound   "
 	}
 	fmt.Fprintf(&b, "    <div id=\"dokuwiki__site\"><div id=\"dokuwiki__top\" class=\"site %s\">\n\n", classes)
 
 	// HEADER
 	b.WriteString("        \n<!-- ********** HEADER ********** -->\n<header id=\"dokuwiki__header\"><div class=\"pad group\">\n\n    \n")
 	b.WriteString("    <div class=\"headings group\">\n        <ul class=\"a11y skip\">\n            <li><a href=\"#dokuwiki__content\">skip to content</a></li>\n        </ul>\n\n")
-	fmt.Fprintf(&b, "        <h1 class=\"logo\"><a href=\"%s\"  accesskey=\"h\" title=\"Home [h]\"><img src=\"%slib/tpl/%s/images/logo.svg\" width=\"1024\" height=\"1024\" alt=\"\" /><span>%s</span></a></h1>\n            </div>\n", wl(model.cfg.StartPage, ""), base, model.cfg.Template, model.cfg.Title)
+	logo := h.logo()
+	fmt.Fprintf(&b, "        <h1 class=\"logo\"><a href=\"%s\"  accesskey=\"h\" title=\"Home [h]\"><img src=\"%s\" width=\"1024\" height=\"1024\" alt=\"\" /><span>%s</span></a></h1>\n            </div>\n", wl(model.cfg.StartPage, ""), logo, q(model.cfg.Title))
+	if model.cfg.Tagline != "" {
+		fmt.Fprintf(&b, "        <p class=\"claim\">%s</p>\n", q(model.cfg.Tagline))
+	}
 
 	b.WriteString("\n    <div class=\"tools group\">\n        <!-- USER TOOLS -->\n        \n        <!-- SITE TOOLS -->\n        <div id=\"dokuwiki__sitetools\">\n            <h3 class=\"a11y\">Site Tools</h3>\n")
 	// tpl_searchform()
@@ -112,33 +141,45 @@ func (h *Handler) render(model templateModel) []byte {
 	fmt.Fprintf(&b, "                <form action=\"%sdoku.php\" method=\"get\" accept-charset=\"utf-8\"><div class=\"no\"><input type=\"hidden\" name=\"id\" value=\"%s\" /><select name=\"do\" class=\"edit quickselect\" title=\"Tools\"><option value=\"\">Tools</option><optgroup label=\"Page Tools\"><option value=\"edit\">%s</option><option value=\"revisions\">Old revisions</option><option value=\"backlink\">Backlinks</option></optgroup><optgroup label=\"Site Tools\"><option value=\"recent\">Recent Changes</option><option value=\"media\">Media Manager</option><option value=\"index\">Sitemap</option></optgroup></select><button type=\"submit\">&gt;</button></div></form>", base, q(model.pageID), createLabel)
 	b.WriteString("            </div>\n            <ul>\n")
 	fmt.Fprintf(&b, "                <li class=\"action recent\"><a href=\"%s\" title=\"Recent Changes [r]\" rel=\"nofollow\" accesskey=\"r\">Recent Changes</a></li>", wl(model.pageID, "recent"))
-	mediaNS := strings.ReplaceAll(escapeAttr(ns), ":", "%3A")
+	mediaNS := rawurlencodePath(ns)
 	fmt.Fprintf(&b, "<li class=\"action media\"><a href=\"%sdoku.php?id=%s&amp;do=media&amp;ns=%s\" title=\"Media Manager\" rel=\"nofollow\">Media Manager</a></li>", base, q(model.pageID), mediaNS)
 	fmt.Fprintf(&b, "<li class=\"action index\"><a href=\"%s\" title=\"Sitemap [x]\" rel=\"nofollow\" accesskey=\"x\">Sitemap</a></li>            </ul>\n", wl(model.pageID, "index"))
 	b.WriteString("        </div>\n\n    </div>\n\n    <!-- BREADCRUMBS -->\n            <div class=\"breadcrumbs\">\n                                        <div class=\"trace\">")
-	if len(model.crumbs) > 0 {
-		b.WriteString("<span class=\"bchead\">Trace:</span>")
-		for i, crumb := range model.crumbs {
-			b.WriteString(" <span class=\"bcsep\">•</span> ")
-			last := i == len(model.crumbs)-1
-			if last {
-				b.WriteString("<span class=\"curid\">")
-			}
-			fmt.Fprintf(&b, "<bdi><a href=\"%s\"  class=\"breadcrumbs\" title=\"%s\">%s</a></bdi>", wl(crumb, ""), q(crumb), q(noNSorNS(crumb)))
-			if last {
-				b.WriteString("</span>")
-			}
+	b.WriteString("<span class=\"bchead\">Trace:</span>")
+	for i, crumb := range model.crumbs {
+		b.WriteString(" <span class=\"bcsep\">•</span> ")
+		last := i == len(model.crumbs)-1
+		if last {
+			b.WriteString("<span class=\"curid\">")
 		}
-	} else {
-		b.WriteString("<span class=\"bchead\">Trace:</span>")
+		fmt.Fprintf(&b, "<bdi><a href=\"%s\"  class=\"breadcrumbs\" title=\"%s\">%s</a></bdi>", wl(crumb, ""), q(crumb), q(noNSorNS(crumb)))
+		if last {
+			b.WriteString("</span>")
+		}
 	}
 	b.WriteString("</div>\n                    </div>\n    \n    <hr class=\"a11y\" />\n</div></header><!-- /header -->\n\n")
 
 	// WRAPPER / CONTENT
-	b.WriteString("        <div class=\"wrapper group\">\n\n            \n            <!-- ********** CONTENT ********** -->\n            <main id=\"dokuwiki__content\"><div class=\"pad group\">\n                \n")
+	b.WriteString("        <div class=\"wrapper group\">\n\n")
+	if model.showSidebar {
+		b.WriteString("            <!-- ********** ASIDE ********** -->\n<nav id=\"dokuwiki__aside\" aria-label=\"Sidebar\"><div class=\"pad aside include group\">\n                    <h3 class=\"toggle\">Sidebar</h3>\n                    <div class=\"content\"><div class=\"group\">\n")
+		b.WriteString(model.sidebarBody)
+		b.WriteString("</div></div>\n                </div></nav><!-- /aside -->\n")
+	}
+	b.WriteString("            \n            <!-- ********** CONTENT ********** -->\n            <main id=\"dokuwiki__content\"><div class=\"pad group\">\n                \n")
+	if len(model.messages) > 0 {
+		b.WriteString("                <div class=\"msgarea\">")
+		for _, m := range model.messages {
+			b.WriteString(msgArea(m.kind, m.text))
+		}
+		b.WriteString("</div>\n")
+	}
 	fmt.Fprintf(&b, "                <div class=\"pageId\"><span>%s</span></div>\n\n", q(model.pageID))
-	b.WriteString("                <div class=\"page group\">\n                                                            <!-- wikipage start -->")
+	b.WriteString("                <div class=\"page group\">\n")
+	b.WriteString(h.includeFile("pageheader.html"))
+	b.WriteString("                                                            <!-- wikipage start -->")
 	b.WriteString(model.body)
+	b.WriteString(h.includeFile("pagefooter.html"))
 	b.WriteString("                    <!-- wikipage stop -->\n                                    </div>\n\n")
 
 	// docInfo (tpl_pageinfo)
@@ -155,9 +196,10 @@ func (h *Handler) render(model templateModel) []byte {
 
 	// FOOTER
 	b.WriteString("        \n<!-- ********** FOOTER ********** -->\n<footer id=\"dokuwiki__footer\"><div class=\"pad\">\n")
-	b.WriteString("    <div class=\"license\">Except where otherwise noted, content on this wiki is licensed under the following license: <bdi><a href=\"https://creativecommons.org/licenses/by-nc-sa/4.0/deed.en\" rel=\"license\" class=\"urlextern\">CC Attribution-Noncommercial-Share Alike 4.0 International</a></bdi></div>\n")
+	license := h.licenseInfo()
+	fmt.Fprintf(&b, "    <div class=\"license\">Except where otherwise noted, content on this wiki is licensed under the following license: <bdi><a href=\"%s\" rel=\"license\" class=\"urlextern\">%s</a></bdi></div>\n", q(license.URL), q(license.Name))
 	b.WriteString("    <div class=\"buttons\">\n")
-	b.WriteString("        <a href=\"https://creativecommons.org/licenses/by-nc-sa/4.0/deed.en\" rel=\"license\"><img src=\"/lib/images/license/button/cc-by-nc-sa.png\" alt=\"CC Attribution-Noncommercial-Share Alike 4.0 International\" /></a>")
+	fmt.Fprintf(&b, "        <a href=\"%s\" rel=\"license\"><img src=\"%slib/images/license/button/cc-by-nc-sa.png\" alt=\"%s\" /></a>", q(license.URL), base, q(license.Name))
 	for _, btn := range []struct{ href, src, alt, title, wh string }{
 		{"https://www.dokuwiki.org/donate", "/lib/tpl/dokuwiki/images/button-donate.gif", "Donate", "Donate", "width=\"80\" height=\"15\""},
 		{"https://php.net", "/lib/tpl/dokuwiki/images/button-php.gif", "Powered by PHP", "Powered by PHP", "width=\"80\" height=\"15\""},
@@ -165,7 +207,6 @@ func (h *Handler) render(model templateModel) []byte {
 		{"//jigsaw.w3.org/css-validator/check/referer?profile=css3", "/lib/tpl/dokuwiki/images/button-css.png", "Valid CSS", "Valid CSS", "width=\"80\" height=\"15\""},
 		{"https://dokuwiki.org/", "/lib/tpl/dokuwiki/images/button-dw.png", "Driven by DokuWiki", "Driven by DokuWiki", "width=\"80\" height=\"15\""},
 	} {
-		_ = btn.wh
 		if strings.Contains(btn.src, "button-dw") {
 			fmt.Fprintf(&b, "        <a href=\"%s\" title=\"%s\" ><img\n            src=\"%s\" %s\n            alt=\"%s\" /></a>\n", btn.href, btn.title, base+strings.TrimPrefix(btn.src, "/"), btn.wh, btn.alt)
 		} else {
@@ -174,10 +215,66 @@ func (h *Handler) render(model templateModel) []byte {
 	}
 	b.WriteString("    </div>\n\n    </div></footer><!-- /footer -->\n    </div></div><!-- /site -->\n\n")
 
-	// Indexer web bug + screen mode helper
 	fmt.Fprintf(&b, "    <div class=\"no\"><img src=\"%slib/exe/taskrunner.php?id=%s&amp;%d\" width=\"2\" height=\"1\" alt=\"\" /></div>\n", base, rawurlencodePath(model.pageID), model.now.Unix())
 	b.WriteString("    <div id=\"screen__mode\" class=\"no\"></div></body>\n</html>\n")
 	return []byte(b.String())
+}
+
+type licenseInfo struct{ URL, Name string }
+
+func (h *Handler) licenseInfo() licenseInfo {
+	switch h.cfg.License {
+	case "cc-by-sa":
+		return licenseInfo{"https://creativecommons.org/licenses/by-sa/4.0/deed.en", "CC Attribution-Share Alike 4.0 International"}
+	case "cc-by":
+		return licenseInfo{"https://creativecommons.org/licenses/by/4.0/deed.en", "CC Attribution 4.0 International"}
+	case "publicdomain":
+		return licenseInfo{"https://creativecommons.org/publicdomain/zero/1.0/", "Public Domain Dedication"}
+	default:
+		return licenseInfo{"https://creativecommons.org/licenses/by-nc-sa/4.0/deed.en", "CC Attribution-Noncommercial-Share Alike 4.0 International"}
+	}
+}
+
+// assetLookup returns the first existing asset from the PHP lookup order:
+// lib/tpl/<template>/images/<name>, lib/tpl/<template>/<name>,
+// lib/images/<name>.
+func (h *Handler) assetLookup(name string) string {
+	base := h.basePath()
+	for _, rel := range []string{
+		"lib/tpl/" + h.cfg.Template + "/images/" + name,
+		"lib/tpl/" + h.cfg.Template + "/" + name,
+		"lib/images/" + name,
+	} {
+		if h.assetExists(rel) {
+			return base + rel
+		}
+	}
+	return base + "lib/tpl/" + h.cfg.Template + "/images/" + name
+}
+
+func (h *Handler) logo() string {
+	if logo := h.assetLookup("logo.svg"); logo != "" {
+		return logo
+	}
+	return h.basePath() + "lib/tpl/" + h.cfg.Template + "/images/logo.svg"
+}
+
+// includeFile mirrors tpl_includeFile(): local template files are inserted
+// verbatim when present under lib/tpl/<template>/<name>.
+func (h *Handler) includeFile(name string) string {
+	root := h.assetRoot()
+	if root != "" {
+		data, err := os.ReadFile(filepath.Join(root, "tpl", h.cfg.Template, name))
+		if err == nil {
+			return string(data)
+		}
+		return ""
+	}
+	data, err := bundledAssets.ReadFile("testdata/assets/lib/tpl/" + h.cfg.Template + "/" + name)
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 func (h *Handler) basePath() string {
@@ -194,10 +291,46 @@ func (h *Handler) basePath() string {
 	return p
 }
 
-// jsInfo renders the JSINFO object in the same key order as PHP's jsinfo().
-func (h *Handler) jsInfo(m templateModel) string {
+// jsInfo renders the JSINFO object in PHP's key order. Extra Config.JSInfo
+// fields are appended in sorted order so output is deterministic.
+func (h *Handler) jsInfo(m templateModel, act string) string {
 	ns := getNS(m.pageID)
-	return fmt.Sprintf(`{"id":%q,"namespace":%q,"ACT":"show","useHeadingNavigation":0,"useHeadingContent":0}`, m.pageID, ns)
+	heading := 0
+	if h.cfg.UseHeading != 0 {
+		heading = 1
+	}
+	base := fmt.Sprintf(`{"id":%q,"namespace":%q,"ACT":%q,"useHeadingNavigation":%d,"useHeadingContent":%d}`, m.pageID, ns, act, heading, heading)
+	if len(m.cfg.JSInfo) > 0 {
+		parts := make([]string, 0, len(m.cfg.JSInfo))
+		for k, v := range m.cfg.JSInfo {
+			parts = append(parts, fmt.Sprintf(`,"%s":%s`, k, phpJSON(v)))
+		}
+		sortStringsGeneric(parts)
+		base = strings.TrimSuffix(base, "}") + strings.Join(parts, "") + "}"
+	}
+	return base
+}
+
+func phpJSON(v any) string {
+	switch x := v.(type) {
+	case string:
+		return fmt.Sprintf("%q", x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	default:
+		return fmt.Sprintf("%v", v)
+	}
+}
+
+func sortStringsGeneric(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
 }
 
 func stripTags(s string) string {
@@ -216,10 +349,7 @@ func stripTags(s string) string {
 	return b.String()
 }
 
-func escapeAttr(s string) string { return hsc(s) }
-
-func iso8601(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05-0700") }
-
+func iso8601(t time.Time) string    { return t.UTC().Format("2006-01-02T15:04:05-0700") }
 func dateFormat(t time.Time) string { return t.UTC().Format("2006/01/02 15:04") }
 
 // pageTools emits the four <li> items of the PageMenu in the same order and
@@ -238,6 +368,10 @@ func pageTools(m templateModel, wl func(id, do string) string) string {
 		{"backlink", "backlink", "", "Backlinks", svgBacklink},
 		{"top", "", "t", "Back to top", svgTop},
 	}
+	// Non-show actions include a "Show page" item before Edit.
+	if m.act != "show" && m.act != "" {
+		items = append([]item{{"show", "", "v", "Show page", svgShow}}, items...)
+	}
 	if !m.exists {
 		items[0].class = "create"
 		items[0].svg = svgCreate
@@ -250,11 +384,10 @@ func pageTools(m templateModel, wl func(id, do string) string) string {
 		href := "#dokuwiki__top"
 		if it.do != "" {
 			href = wl(m.pageID, it.do)
+		} else if it.class == "show" {
+			href = wl(m.pageID, "")
 		}
 		title := it.label
-		if it.class == "top" {
-			href = "#dokuwiki__top"
-		}
 		b.WriteString(`<li class="` + it.class + `"><a href="` + href + `" title="` + title)
 		if it.key != "" {
 			b.WriteString(" [" + it.key + "]")
@@ -269,20 +402,10 @@ func pageTools(m templateModel, wl func(id, do string) string) string {
 }
 
 const (
+	svgShow     = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M13 9h5.5L13 3.5V9M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4c0-1.11.89-2 2-2m9 16v-2H6v2h9m3-4v-2H6v2h12z"/></svg>`
 	svgEdit     = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75L3 17.25z"/></svg>`
 	svgRevs     = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M11 7v5.11l4.71 2.79.79-1.28-4-2.37V7m0-5C8.97 2 5.91 3.92 4.27 6.77L2 4.5V11h6.5L5.75 8.25C6.96 5.73 9.5 4 12.5 4a7.5 7.5 0 0 1 7.5 7.5 7.5 7.5 0 0 1-7.5 7.5c-3.27 0-6.03-2.09-7.06-5h-2.1c1.1 4.03 4.77 7 9.16 7 5.24 0 9.5-4.25 9.5-9.5A9.5 9.5 0 0 0 12.5 2z"/></svg>`
 	svgBacklink = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M10.59 13.41c.41.39.41 1.03 0 1.42-.39.39-1.03.39-1.42 0a5.003 5.003 0 0 1 0-7.07l3.54-3.54a5.003 5.003 0 0 1 7.07 0 5.003 5.003 0 0 1 0 7.07l-1.49 1.49c.01-.82-.12-1.64-.4-2.42l.47-.48a2.982 2.982 0 0 0 0-4.24 2.982 2.982 0 0 0-4.24 0l-3.53 3.53a2.982 2.982 0 0 0 0 4.24m2.82-4.24c.39-.39 1.03-.39 1.42 0a5.003 5.003 0 0 1 0 7.07l-3.54 3.54a5.003 5.003 0 0 1-7.07 0 5.003 5.003 0 0 1 0-7.07l1.49-1.49c-.01.82.12 1.64.4 2.43l-.47.47a2.982 2.982 0 0 0 0 4.24 2.982 2.982 0 0 0 4.24 0l3.53-3.53a2.982 2.982 0 0 0 0-4.24.973.973 0 0 1 0-1.42z"/></svg>`
 	svgTop      = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8v12z"/></svg>`
 	svgCreate   = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M13.118 16.118h3v-3h2v3h3v2h-3v3h-2v-3h-3zM20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75z"/></svg>`
 )
-
-// sortStrings is used to keep attribute order deterministic when tests
-// marshal extra JSINFO fields.
-func sortStrings(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
