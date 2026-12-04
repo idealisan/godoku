@@ -27,12 +27,27 @@ type Store interface {
 	ReadMeta(ctx context.Context, id PageID) (Metadata, error)
 	WriteMeta(ctx context.Context, id PageID, m Metadata, merge bool) error
 	// Media operations.
-	ReadMedia(ctx context.Context, id string) ([]byte, error)
+	ReadMedia(ctx context.Context, id string, rev int64) ([]byte, error)
 	WriteMedia(ctx context.Context, id string, data []byte, edit PageEdit) error
+	DeleteMedia(ctx context.Context, id string, edit PageEdit) error
 	ListMedia(ctx context.Context, namespace string) ([]string, error)
-	MediaInfo(ctx context.Context, id string) (MediaInfo, error)
+	MediaInfo(ctx context.Context, id string, rev int64) (MediaInfo, error)
 	// Lock / Unlock manage data/locks/<id>.lock. Unlock is idempotent.
 	Lock(ctx context.Context, id PageID) (UnlockFunc, error)
+	// IsLocked / ForceUnlock support cross-request lock management
+	// (core.unlockPages can release locks acquired by other requests).
+	IsLocked(ctx context.Context, id PageID) (bool, error)
+	ForceUnlock(ctx context.Context, id PageID) error
+	// Search performs DokuWiki fulltext search with snippets and hits.
+	Search(ctx context.Context, query string) ([]SearchHit, error)
+}
+
+// SearchHit is one fulltext search result.
+type SearchHit struct {
+	ID      PageID
+	Score   int
+	Snippet string
+	Title   string
 }
 
 // UnlockFunc releases a page lock.
@@ -59,4 +74,9 @@ type Auth interface {
 	IsMember(rule string, p Principal) bool
 	// WhoAmI returns the current principal.
 	WhoAmI(ctx context.Context) Principal
+	// CreateUser / DeleteUsers / Login / Logoff mirror the PHP auth backend.
+	CreateUser(ctx context.Context, user, password, name, email, group string) error
+	DeleteUsers(ctx context.Context, users []string) ([]string, error)
+	Login(ctx context.Context, user, password string) (bool, error)
+	Logoff(ctx context.Context) error
 }
