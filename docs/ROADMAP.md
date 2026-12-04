@@ -44,11 +44,16 @@
 - [x] 静态资源（CSS/JS/图片）路径与 MIME
 - [x] 基于真实 PHP 页面输出的 golden fixture 对比
 
-## 阶段 5：集成
+## 阶段 5：认证、统一配置与集成（分支 `impl/integration`）
 
-- [x] 合并各分支到 `main`，解决接口差异
-- [x] 端到端测试：启动 Go 服务，用真实客户端/脚本访问
-- [x] 与 PHP 原版做 diffs，形成兼容性报告
-- [x] 发布首个可用版本
+- [x] `wiki.Auth` 实现：`auth_isMember`（@ALL/@group/逗号分隔/cleanUser/cleanGroup/大小写）、`auth_aclcheck_cb`（useacl=0 返回 AUTH_UPLOAD，useacl=1 精确页 + 命名空间层级）、`WhoAmI`
+- [x] 用 PHP `inc/auth.php` 生成 golden 值，Go 测试逐条比对
+- [x] 统一 `SiteConfig`（`internal/site`）：baseURL/siteURL/title/version/lang/direction/template/start/toc 阈值/fnencode/useslash/deaccent/securitysalt/remote/remoteuser/assetsDir 贯穿 cmd→adapters→各层
+- [x] `ParserRenderer` 使用 `wiki.RenderContext` 的 per-request PageID，不再写死 start page；`Render` 保留 TOC/Info
+- [x] `WebStore` 用 `wiki.Store.PageInfo` 一次取 mtime，消除 TOCTOU；传递 IDConfig
+- [x] cmd/godoku 全 flag 化，启动时校验配置；`feed.php` 与各 `lib/exe/*.php` 路由到 web/API handler
+- [x] CI 检出 `dokuwiki/dokuwiki` 参考仓库并设置 `GODOKU_REF_DATA`，集成测试缺数据时 `t.Fatal`，禁止 silent skip
+- [x] 端到端测试经 cmd 的 mux 发 Web+API 请求，逐字节比对 golden：页面视图、XML-RPC/JSON-RPC、putPage 后 meta/changelog、鉴权链、clean URL
+- [ ] 将各层的 `KNOWN_GAPS.md` 中尚未解决的差距逐条消化（由各层 agent 负责；状态以对应文件为准）
 
 > 各分支完成度与已知差距以对应包内的 `KNOWN_GAPS.md` 为准。诚实记录差距优先于宣称兼容。

@@ -27,7 +27,9 @@
 
 ## 项目结构
 
-- `internal/wiki/` — 共享领域类型与接口（`Page`、`Store`、`Renderer`）
+- `internal/wiki/` — 共享领域类型与接口（`Page`、`Store`、`Renderer`、`Auth`）
+- `internal/auth/` — `wiki.Auth` 实现：ACL 检查、成员匹配、WhoAmI
+- `internal/site/` — 统一 `SiteConfig`，贯穿 cmd→adapters→各层
 - `internal/storage/` — DokuWiki 数据目录的文件格式兼容实现
 - `internal/parser/` — wiki 语法解析与 XHTML 渲染
 - `internal/api/` — XML-RPC / JSON-RPC 兼容接口
@@ -52,6 +54,8 @@
 ## 构建与测试
 
 ```bash
+# 本地运行需要参考数据；CI 会自动 checkout dokuwiki/dokuwiki 到 dokuwiki-reference/
+export GODOKU_REF_DATA="$PWD/dokuwiki-reference/data"
 go build ./...
 go test ./...
 ```
@@ -63,13 +67,12 @@ go run ./cmd/godoku \
   -addr :8080 \
   -data /path/to/dokuwiki/data \
   -start wiki:welcome \
-  -assets /path/to/dokuwiki   # 包含 lib/ 的 DokuWiki 根目录；留空使用内嵌资源 \
+  -base-url / \
+  -site-url http://localhost:8080/ \
+  -lang en \
+  -useacl=false \
   -remote-user ''   # 留空以启用远程 API（PHP 默认 '!!not set!!' 为禁用）
 ```
-
-`-assets` 指向 DokuWiki 安装根目录（其中包含 `lib/tpl`、`lib/scripts`、
-`lib/images` 等）。留空时 Web 层使用 `internal/web/testdata/assets/lib`
-下嵌入的完整静态资源树，因此生产默认部署也能拿到 CSS/JS/图片。
 
 服务启动后：
 
@@ -78,9 +81,15 @@ go run ./cmd/godoku \
 
 ## 开发状态
 
-四个兼容层（存储、解析、远程 API、Web 模板）均已实现并合并到 `main`，且已通过组装后的端到端集成测试：用真实 DokuWiki data 目录启动 Go 服务，页面视图返回 200，XML-RPC `wiki.getPage` 返回真实页面源码。
+四个兼容层（存储、解析、远程 API、Web 模板）均已实现，集成层完成了：
 
-各层的字节级兼容范围与已知差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`。
+- `wiki.Auth`：PHP `auth_isMember` / `auth_aclcheck_cb` / `WhoAmI` 语义，golden 值由 PHP 参考生成并逐条验证。
+- 统一 `SiteConfig`：所有站点配置从 cmd 经 adapters 贯穿到各层，消除硬编码。
+- `ParserRenderer` 使用 per-request `wiki.RenderContext`，`WebStore` 用 `PageInfo` 一次取 mtime。
+- 端到端测试经 cmd 的 mux 发 Web + XML-RPC/JSON-RPC 请求，逐字节比对 golden，覆盖 putPage 后的 meta/changelog、鉴权链与 clean URL。
+- CI 检出 `dokuwiki/dokuwiki` 参考仓库并设置 `GODOKU_REF_DATA`，集成测试缺数据时直接失败，不再静默跳过。
+
+各层的字节级兼容范围与尚未消除的差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`；路线图中已不再保留“全部 KNOWN_GAPS 已消除”的宣称。
 
 ## License
 

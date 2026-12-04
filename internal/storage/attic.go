@@ -1,8 +1,8 @@
 package storage
 
 import (
-	"crypto/md5"
-	"encoding/hex"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,7 +11,7 @@ import (
 )
 
 // AtticPath returns the path for a revision in data/attic/.
-// PHP wikiFN($id, $rev): data/attic/<ns>/<page>.<rev>.txt
+// PHP wikiFN($id, $rev): data/attic/<ns>/<page>.<rev>.txt[.gz|.bz2]
 func AtticPath(dataDir string, id PageID, rev int64) (string, error) {
 	return AtticPathWithConfig(dataDir, id, rev, IDConfig{})
 }
@@ -30,34 +30,45 @@ func AtticPathWithConfig(dataDir string, id PageID, rev int64, cfg IDConfig) (st
 	if filepath.Base(filepath.Clean(base)) != "attic" {
 		base = filepath.Join(base, "attic")
 	}
-	return filepath.Join(base, filepath.FromSlash(rel)) + "." + itoa(rev) + ".txt", nil
+	path := filepath.Join(base, filepath.FromSlash(rel)) + "." + strconv.FormatInt(rev, 10) + ".txt"
+	// wikiFN() prefers whichever compressed file already exists.
+	for _, ext := range []string{".gz", ".bz2"} {
+		if _, err := os.Stat(path + ext); err == nil {
+			return path + ext, nil
+		}
+	}
+	// Default compression is gzip (conf/dokuwiki.php).
+	return path + ".gz", nil
 }
 
 // LockPath returns the lock file path for id. PHP wikiLockFN() uses
 // md5(cleanID($id)) . '.lock' in data/locks/.
 func LockPath(dataDir string, id PageID) (string, error) {
+	return LockPathWithConfig(dataDir, id, IDConfig{})
+}
+
+func LockPathWithConfig(dataDir string, id PageID, cfg IDConfig) (string, error) {
 	if dataDir == "" {
 		return "", errEmptyDataDir
 	}
-	clean := CleanID(string(id))
-	sum := md5.Sum([]byte(clean))
-	hexSum := hex.EncodeToString(sum[:])
+	clean := CleanIDWithConfig(string(id), cfg)
 	base := dataDir
 	if filepath.Base(filepath.Clean(base)) != "locks" {
 		base = filepath.Join(base, "locks")
 	}
-	return filepath.Join(base, hexSum+".lock"), nil
+	return filepath.Join(base, pageIDHash(clean)+".lock"), nil
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
-// WriteAttic stores text as an attic revision with the revision's mtime,
-// matching _io_writeWikiPage_action() in inc/io.php.
+// WriteAttic stores text as an uncompressed attic revision with the
+// revision's mtime. Kept for compatibility; Store writes gzip like PHP.
 func WriteAttic(dataDir string, id PageID, rev int64, text string) error {
-	path, err := AtticPath(dataDir, id, rev)
+	path, err := AtticPathWithConfig(dataDir, id, rev, IDConfig{})
 	if err != nil {
 		return err
 	}
+	path = strings.TrimSuffix(strings.TrimSuffix(path, ".gz"), ".bz2")
 	if err := atomicWrite(path, []byte(text), 0o644); err != nil {
 		return err
 	}
@@ -68,6 +79,23 @@ func WriteAttic(dataDir string, id PageID, rev int64, text string) error {
 // AcquireLock creates an exclusive lock file with O_EXCL, returning false
 // when another process holds the lock. Call ReleaseLock to remove it.
 func AcquireLock(dataDir string, id PageID) (path string, ok bool, err error) {
+	path, err = LockPath(dataDir, id)
+	if err != nil {
+		return "", false, err
+	}
+	return AcquireLockAt(path)
+}
+
+func ReleaseLock(path string) error {
+	err := os.Remove(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// AcquireLockWithConfig is AcquireLock with explicit ID configuration.
+func AcquireLockWithConfig(dataDir string, id PageID, cfg IDConfig) (path string, ok bool, err error) {
 	path, err = LockPath(dataDir, id)
 	if err != nil {
 		return "", false, err
@@ -85,13 +113,6 @@ func AcquireLock(dataDir string, id PageID) (path string, ok bool, err error) {
 	if err := f.Close(); err != nil {
 		return path, false, err
 	}
+	_ = cfg
 	return path, true, nil
-}
-
-func ReleaseLock(path string) error {
-	err := os.Remove(path)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
 }

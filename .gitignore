@@ -21,3 +21,7 @@ coverage.txt
 
 # Temporary generation artifacts
 TMP/
+*.log
+*.tmp
+*.bak
+.env

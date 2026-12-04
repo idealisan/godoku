@@ -87,7 +87,7 @@ func TestJSONRPCGolden(t *testing.T) {
 			// containing "page text"; match that here.
 			if tc.name == "v2_getpage" {
 				s.Store = newMemStore()
-				_ = s.Store.WritePage(t.Context(), wiki.PageID("wiki:syntax"), "page text", wiki.PageEdit{})
+				_ = s.Store.WritePage(t.Context(), "wiki:syntax", "page text", wiki.PageEdit{})
 			}
 			rec := doJSON(t, s, tc.body, tc.path)
 			if rec.Code != tc.status {

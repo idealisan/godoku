@@ -1,12 +1,14 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 // MetaData is the subset of the DokuWiki meta array we expose. The full PHP
@@ -20,6 +22,7 @@ type MetaData struct {
 	Creator     string
 	Summary     string // current.last_change.sum
 	Revision    int64
+	Description string
 	HasMetadata bool // a .meta file was present and decoded
 }
 
@@ -27,7 +30,7 @@ type MetaData struct {
 func ReadMetaFile(path string) (MetaData, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return MetaData{}, nil
 		}
 		return MetaData{}, err
@@ -61,6 +64,28 @@ func metaFromPHP(root PHPValue) MetaData {
 	return m
 }
 
+func metaFromPHPWiki(root PHPValue) wiki.Metadata {
+	m := metaFromPHP(root)
+	return wiki.Metadata{
+		Title: m.Title, Date: m.Date, Created: m.Created,
+		User: m.User, Creator: m.Creator, Summary: m.Summary,
+		LastChange: m.Revision, Revision: m.Revision,
+		Description: m.Description,
+	}
+}
+
+func fromWikiMetadata(m wiki.Metadata) MetaData {
+	rev := m.Revision
+	if rev == 0 {
+		rev = m.LastChange
+	}
+	return MetaData{
+		Title: m.Title, Date: m.Date, Created: m.Created,
+		User: m.User, Creator: m.Creator, Summary: m.Summary,
+		Revision: rev, Description: m.Description,
+	}
+}
+
 // MetaFilePath returns the path of the .meta file for id.
 func MetaFilePath(dataDir string, id PageID) (string, error) {
 	return metaFilePathWithConfig(dataDir, id, IDConfig{})
@@ -83,17 +108,25 @@ func metaFilePathWithConfig(dataDir string, id PageID, cfg IDConfig) (string, er
 	return filepath.Join(base, filepath.FromSlash(rel)) + ".meta", nil
 }
 
-// WriteMetaFile writes a minimal but valid DokuWiki .meta file for the
-// supported fields. Unknown fields in the existing file are preserved when
-// mergeExisting is true; this keeps byte compatibility for fields we do not
-// manage (title, description, relations, etc.).
+// WriteMetaFile writes a DokuWiki .meta file with PHP's p_set_metadata()
+// key ordering: date (created then modified), user, creator, last_change.
+// Unknown fields are preserved when mergeExisting is true.
 func WriteMetaFile(path string, m MetaData, mergeExisting bool) error {
 	root := PHPValue{Type: 'a'}
 	if mergeExisting {
-		if data, err := os.ReadFile(path); err == nil {
-			if decoded, err := DecodePHPSerialize(data); err == nil && decoded.Type == 'a' {
-				root = decoded
+		data, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil {
+			decoded, err := DecodePHPSerialize(data)
+			if err != nil {
+				return fmt.Errorf("decode meta %s: %w", path, err)
 			}
+			if decoded.Type != 'a' {
+				return fmt.Errorf("meta %s: expected array, got %c", path, decoded.Type)
+			}
+			root = decoded
 		}
 	}
 	if !root.Has("current") {
@@ -107,8 +140,6 @@ func WriteMetaFile(path string, m MetaData, mergeExisting bool) error {
 	cur = setMetaFields(cur, m)
 	root = phpArraySet(root, phpString("current"), cur)
 
-	// Keep "persistent" fields in sync with DokuWiki's p_set_metadata(),
-	// which writes both the current and persistent arrays for plain keys.
 	pers := root.Get("persistent")
 	pers = setMetaFields(pers, m)
 	root = phpArraySet(root, phpString("persistent"), pers)
@@ -120,15 +151,8 @@ func WriteMetaFile(path string, m MetaData, mergeExisting bool) error {
 }
 
 func setMetaFields(v PHPValue, m MetaData) PHPValue {
-	if m.Title != "" {
-		v = phpArraySet(v, phpString("title"), phpString(m.Title))
-	}
-	if m.User != "" {
-		v = phpArraySet(v, phpString("user"), phpString(m.User))
-	}
-	if m.Creator != "" {
-		v = phpArraySet(v, phpString("creator"), phpString(m.Creator))
-	}
+	// PHP's p_set_metadata writes the date array with "created" before
+	// "modified", then user, creator and last_change in that order.
 	if m.Date != 0 || m.Created != 0 {
 		date := v.Get("date")
 		if date.Type != 'a' {
@@ -142,14 +166,25 @@ func setMetaFields(v PHPValue, m MetaData) PHPValue {
 		}
 		v = phpArraySet(v, phpString("date"), date)
 	}
+	if m.User != "" {
+		v = phpArraySet(v, phpString("user"), phpString(m.User))
+	}
+	if m.Creator != "" {
+		v = phpArraySet(v, phpString("creator"), phpString(m.Creator))
+	}
+	if m.Title != "" {
+		v = phpArraySet(v, phpString("title"), phpString(m.Title))
+	}
+	if m.Description != "" {
+		v = phpArraySet(v, phpString("description"), phpString(m.Description))
+	}
 	if m.Summary != "" || m.Revision != 0 {
 		last := v.Get("last_change")
 		if last.Type != 'a' {
-			last = PHPValue{Type: 'a'}
+			last = lastChangeValue(ChangesEntry{User: m.User, Summary: m.Summary})
 		}
 		if m.Revision != 0 {
 			last = phpArraySet(last, phpString("date"), phpInt(m.Revision))
-			last = phpArraySet(last, phpString("timestamp"), phpInt(m.Revision))
 		}
 		if m.Summary != "" {
 			last = phpArraySet(last, phpString("sum"), phpString(m.Summary))
@@ -208,13 +243,8 @@ func ParseChangesLine(line string) (ChangesEntry, error) {
 		Date: date, IP: fields[1], Type: fields[2], ID: fields[3],
 		User: fields[4], Summary: fields[5], Extra: fields[6],
 	}
-	if len(fields) >= 8 {
+	if len(fields) >= 8 && fields[7] != "" {
 		e.SizeChange, _ = strconv.ParseInt(fields[7], 10, 64)
 	}
 	return e, nil
-}
-
-// SortPageIDs returns ids sorted for deterministic ListPages output.
-func SortPageIDs(ids []string) {
-	sort.Strings(ids)
 }

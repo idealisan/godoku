@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/idealisan/godoku/internal/phpcompat"
 )
 
 // Value is a dynamically typed API value. It keeps the PHP type distinctions
@@ -113,54 +115,51 @@ func (v Value) Get(name string) (Value, bool) {
 
 // encoding/json helpers used by the JSON-RPC endpoint and the test fixtures.
 
-// MarshalJSON implements json.Marshaler. It intentionally uses the same
-// conversions as PHP's json_encode: dates become ISO strings, base64 becomes
-// a base64 string, structs become objects and lists become arrays.
+// MarshalJSON implements json.Marshaler using PHP-compatible escaping.
 func (v Value) MarshalJSON() ([]byte, error) {
+	return phpcompat.EncodeJSON(v.toInterface())
+}
+
+// toInterface converts a Value to the representation consumed by
+// phpcompat.EncodeJSON, preserving PHP's insertion order for structs via the
+// special "\x00order" key understood by that package.
+func (v Value) toInterface() any {
 	switch v.kind {
 	case kindNil:
-		return []byte("null"), nil
+		return nil
 	case kindInt:
-		return strconv.AppendInt(nil, v.i, 10), nil
+		return v.i
 	case kindFloat:
-		return strconv.AppendFloat(nil, v.f, 'g', -1, 64), nil
+		return v.f
 	case kindBool:
-		return strconv.AppendBool(nil, v.b), nil
+		return v.b
 	case kindString:
-		return json.Marshal(v.s)
+		return v.s
 	case kindDate:
-		return json.Marshal(v.when.Format(time.RFC3339))
+		return v.when.Format(time.RFC3339)
 	case kindBase64:
-		return json.Marshal(b64Encode(v.bytes))
+		return b64Encode(v.bytes)
 	case kindArray:
-		parts := make([][]byte, 0, len(v.list))
+		out := make([]any, 0, len(v.list))
 		for _, item := range v.list {
-			b, err := item.MarshalJSON()
-			if err != nil {
-				return nil, err
-			}
-			parts = append(parts, b)
+			out = append(out, item.toInterface())
 		}
-		return jsonConcat('[', ']', parts), nil
+		return out
 	case kindStruct:
-		parts := make([][]byte, 0, len(v.obj))
-		// PHP json_encode on an object uses insertion order.
+		out := make(map[string]any, len(v.obj)+1)
+		order := make([]string, 0, len(v.obj)+1)
 		for _, m := range v.obj {
-			key, err := json.Marshal(m.Name)
-			if err != nil {
-				return nil, err
-			}
-			val, err := m.Value.MarshalJSON()
-			if err != nil {
-				return nil, err
-			}
-			parts = append(parts, append(append([]byte(nil), key...), append([]byte(":"), val...)...))
+			order = append(order, m.Name)
+			out[m.Name] = m.Value.toInterface()
 		}
-		return jsonConcat('{', '}', parts), nil
+		out["\x00order"] = order
+		return out
 	default:
-		return nil, fmt.Errorf("unknown value kind %d", v.kind)
+		return nil
 	}
 }
+
+func jsonUnmarshal(data []byte, v *Value) error { return json.Unmarshal(data, v) }
 
 func jsonConcat(open, close byte, parts [][]byte) []byte {
 	out := []byte{open}
@@ -293,7 +292,8 @@ func (v Value) phpInt() int64 {
 	}
 }
 
-// phpBool mirrors a PHP boolean cast for API arguments.
+// phpBool mirrors PHP's (bool) cast. For strings PHP applies trim() first:
+// (bool)trim($s) is false for "", "0", and all-whitespace strings.
 func (v Value) phpBool() bool {
 	switch v.kind {
 	case kindBool:
@@ -303,7 +303,8 @@ func (v Value) phpBool() bool {
 	case kindFloat:
 		return v.f != 0
 	case kindString:
-		return v.s != "" && v.s != "0"
+		s := phpcompat.Trim(v.s)
+		return s != "" && s != "0"
 	case kindArray:
 		return len(v.list) > 0
 	case kindStruct:
@@ -327,9 +328,10 @@ func xmlEscape(s string) string {
 }
 
 // doubleString mirrors PHP's string conversion of a float as used by
-// IXR_Value::getXml() ('<double>' . $this->data . '</double>').
+// IXR_Value::getXml() ('<double>' . $this->data . '</double>'), including
+// 1.0E-6 / 1.0E+20 formatting.
 func doubleString(f float64) string {
-	return strconv.FormatFloat(f, 'g', -1, 64)
+	return phpcompat.FormatFloat(f)
 }
 
 // xmlValue renders a value exactly like IXR\DataType\Value::getXml().

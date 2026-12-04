@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'impl/**']
   pull_request:
 
 jobs:
@@ -10,12 +10,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Checkout PHP DokuWiki reference for golden fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: dokuwiki/dokuwiki
+          path: dokuwiki-reference
+          fetch-depth: 1
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
       - name: Build
         run: go build ./...
-      - name: Test
-        run: go test ./...
       - name: Vet
         run: go vet ./...
+      - name: Test (with real PHP reference data)
+        env:
+          # The integration tests must run against the real DokuWiki data
+          # directory. Missing data is a hard failure, not a silent skip.
+          GODOKU_REF_DATA: ${{ github.workspace }}/dokuwiki-reference/data
+        run: go test -count=1 -v ./...

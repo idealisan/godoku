@@ -1,0 +1,141 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+
+	"github.com/idealisan/godoku/internal/adapters"
+	"github.com/idealisan/godoku/internal/api"
+	"github.com/idealisan/godoku/internal/auth"
+	"github.com/idealisan/godoku/internal/parser"
+	"github.com/idealisan/godoku/internal/site"
+	"github.com/idealisan/godoku/internal/storage"
+	"github.com/idealisan/godoku/internal/web"
+	"github.com/idealisan/godoku/internal/wiki"
+)
+
+// Server bundles the assembled HTTP handler with its collaborators so tests
+// can inspect and exercise individual layers.
+type Server struct {
+	Handler  http.Handler
+	Store    wiki.Store
+	Auth     wiki.Auth
+	Renderer wiki.Renderer
+	Web      http.Handler
+	API      http.Handler
+	Site     site.Config
+}
+
+// NewServer assembles the full DokuWiki-compatible HTTP service from a single
+// SiteConfig. cmd/godoku and the end-to-end tests both use this function, so
+// the tested mux is exactly the one the binary serves.
+func NewServer(cfg site.Config) (*Server, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	idCfg := storage.IDConfig{
+		UseSlash: cfg.UseSlash,
+		Deaccent: cfg.Deaccent,
+		FNEncode: cfg.FNEncode,
+	}
+	store, err := storage.NewStoreWithConfig(cfg.DataDir, idCfg)
+	if err != nil {
+		return nil, fmt.Errorf("adapters: open store: %w", err)
+	}
+
+	a, err := auth.New(auth.Config{
+		UseACL:        cfg.UseACL,
+		Superuser:     cfg.Superuser,
+		Manager:       cfg.Manager,
+		CaseSensitive: cfg.CaseSensitive,
+		IDConfig: auth.IDConfig{
+			SepChar:  '_',
+			UseSlash: cfg.UseSlash,
+			Deaccent: cfg.Deaccent,
+		},
+		ACLFile: cfg.ACLFile,
+		Users:   toAuthUsers(cfg.Users),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("adapters: auth: %w", err)
+	}
+
+	renderer := &adapters.ParserRenderer{Site: cfg, Store: store, WithTOC: true}
+	webHandler, err := web.NewHandler(web.Config{
+		Store:       store,
+		Renderer:    renderer,
+		AssetsDir:   cfg.AssetsDir,
+		BasePath:    cfg.BaseURL,
+		BaseURL:     cfg.SiteURL,
+		SiteURL:     cfg.SiteURL,
+		IDConfig:    idCfg,
+		Title:       cfg.Title,
+		Lang:        cfg.Lang,
+		Direction:   cfg.Direction,
+		Template:    cfg.Template,
+		StartPage:   cfg.StartPage,
+		Tagline:     cfg.Tagline,
+		Sidebar:     cfg.Sidebar,
+		TCSSeed:     cfg.TCSSeed,
+		TJQuerySeed: cfg.TJQuerySeed,
+		Now:         cfg.Now,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("adapters: web handler: %w", err)
+	}
+	apiConfig := api.DefaultConfig()
+	apiConfig.Title = cfg.Title
+	apiConfig.Version = cfg.Version
+	apiConfig.Remote = cfg.Remote
+	apiConfig.RemoteUser = cfg.RemoteUser
+	apiConfig.UseACL = cfg.UseACL
+	apiConfig.BaseURL = cfg.BaseURL
+	apiConfig.SiteURL = cfg.SiteURL
+	apiConfig.MediaSalt = cfg.SecuritySalt
+	apiServer := &api.Server{
+		Config:   apiConfig,
+		Store:    store,
+		Auth:     a,
+		Renderer: renderer,
+	}
+
+	// The API server handles /lib/exe/{xmlrpc,jsonrpc}.php; everything else
+	// falls through to the web handler (page views and /lib/ static assets).
+	mux := http.NewServeMux()
+	mux.Handle("/lib/exe/xmlrpc.php", apiServer)
+	mux.Handle("/lib/exe/jsonrpc.php", apiServer)
+	mux.Handle("/feed.php", webHandler)
+	mux.Handle("/", webHandler)
+
+	// Attach the authenticated principal to every request context so both
+	// web and API layers can use wiki.Auth.WhoAmI / CheckAccess.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		princ := a.PrincipalFromRequest(r)
+		r = r.WithContext(auth.WithPrincipal(r.Context(), princ))
+		mux.ServeHTTP(w, r)
+	})
+
+	return &Server{
+		Handler:  handler,
+		Store:    store,
+		Auth:     a,
+		Renderer: renderer,
+		Web:      webHandler,
+		API:      apiServer,
+		Site:     cfg,
+	}, nil
+}
+
+func toAuthUsers(users map[string]site.UserInfo) map[string]auth.UserInfo {
+	out := make(map[string]auth.UserInfo, len(users))
+	for k, v := range users {
+		out[k] = auth.UserInfo{Name: v.Name, Mail: v.Mail, Groups: v.Groups}
+	}
+	return out
+}
+
+// NewParser creates a parser configured for a single page from SiteConfig.
+// Exposed for tests that render golden fixtures without a full server.
+func NewParser(cfg site.Config, pageID wiki.PageID) *parser.Parser {
+	return parser.New(adapters.ParserConfig(cfg, cfg.RenderContext(pageID)))
+}
