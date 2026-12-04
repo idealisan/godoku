@@ -62,7 +62,7 @@ func checkPage(ctx context.Context, s *Server, id string, rev int64, existCheck 
 			// non-current revision as missing (matches PHP's error 121).
 			return "", &RemoteError{Code: 121, Message: "The requested page (revision) does not exist"}
 		}
-		ok, err := s.Store.PageExists(ctx, wiki.PageID(cleaned))
+		ok, err := s.Store.PageExists(ctx, wiki.PageID(cleaned), 0)
 		if err != nil {
 			return "", &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 		}
@@ -90,7 +90,7 @@ func sGetPageText(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), err
 	}
-	text, err := s.Store.ReadPage(ctx, id)
+	text, err := s.Store.ReadPage(ctx, id, 0)
 	if err != nil {
 		// DokuWiki returns '' for non-existing pages in getPage.
 		return String(""), nil
@@ -122,7 +122,7 @@ func sGetPageHTML(ctx context.Context, args []Value, strict bool) (Value, error)
 		}
 		return Nil(), err
 	}
-	text, err := s.Store.ReadPage(ctx, id)
+	text, err := s.Store.ReadPage(ctx, id, 0)
 	if err != nil {
 		if !strict {
 			return String(""), nil
@@ -171,7 +171,7 @@ func sGetPagelist(ctx context.Context, args []Value) (Value, error) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	items := make([]Value, 0, len(ids))
 	for _, id := range ids {
-		text, err := s.Store.ReadPage(ctx, id)
+		text, err := s.Store.ReadPage(ctx, id, 0)
 		if err != nil {
 			continue
 		}
@@ -213,14 +213,14 @@ func sPutPage(ctx context.Context, args []Value) (Value, error) {
 		return Nil(), err
 	}
 	text := cleanText(args[1].phpString())
-	exists, err := s.Store.PageExists(ctx, id)
+	exists, err := s.Store.PageExists(ctx, id, 0)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
 	if !exists && strings.TrimSpace(text) == "" {
 		return Nil(), &RemoteError{Code: 132, Message: "Refusing to write an empty new wiki page"}
 	}
-	if err := s.Store.WritePage(ctx, id, text); err != nil {
+	if err := s.Store.WritePage(ctx, id, text, wiki.PageEdit{}); err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
 	return Bool(true), nil
@@ -239,7 +239,7 @@ func sAppendPage(ctx context.Context, args []Value) (Value, error) {
 	if id == "" {
 		return Nil(), &RemoteError{Code: 131, Message: "Empty or invalid page ID given"}
 	}
-	current, err := s.Store.ReadPage(ctx, wiki.PageID(id))
+	current, err := s.Store.ReadPage(ctx, wiki.PageID(id), 0)
 	if err != nil {
 		current = ""
 	}

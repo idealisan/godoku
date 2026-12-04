@@ -54,7 +54,10 @@ func (s *Store) pagePath(id wiki.PageID) (string, error) {
 }
 
 // ReadPage returns the raw wiki source for id, byte-for-byte.
-func (s *Store) ReadPage(_ context.Context, id wiki.PageID) (string, error) {
+func (s *Store) ReadPage(ctx context.Context, id wiki.PageID, rev int64) (string, error) {
+	if rev != 0 {
+		return s.ReadRevision(ctx, id, rev)
+	}
 	path, err := s.pagePath(id)
 	if err != nil {
 		return "", err
@@ -71,7 +74,8 @@ func (s *Store) ReadPage(_ context.Context, id wiki.PageID) (string, error) {
 
 // WritePage stores raw wiki source for id. It creates parent directories
 // matching PHP's io_makeFileDir() and sets the file mode to 0644 (fmode).
-func (s *Store) WritePage(_ context.Context, id wiki.PageID, text string) error {
+func (s *Store) WritePage(ctx context.Context, id wiki.PageID, text string, edit wiki.PageEdit) error {
+	_ = edit
 	path, err := s.pagePath(id)
 	if err != nil {
 		return err
@@ -80,7 +84,15 @@ func (s *Store) WritePage(_ context.Context, id wiki.PageID, text string) error 
 }
 
 // PageExists reports whether a page file exists for id.
-func (s *Store) PageExists(_ context.Context, id wiki.PageID) (bool, error) {
+func (s *Store) PageExists(ctx context.Context, id wiki.PageID, rev int64) (bool, error) {
+	if rev != 0 {
+		path, err := AtticPath(s.dataDir, string(id), rev)
+		if err != nil {
+			return false, err
+		}
+		_, err = os.Stat(path)
+		return err == nil, nil
+	}
 	path, err := s.pagePath(id)
 	if err != nil {
 		return false, err
@@ -157,22 +169,23 @@ func (s *Store) ListPages(_ context.Context, namespace string) ([]wiki.PageID, e
 	return res, nil
 }
 
-// ReadMeta reads the .meta file for id.
-func (s *Store) ReadMeta(id wiki.PageID) (MetaData, error) {
+// ReadMeta reads the .meta file for id (wiki.Store signature).
+func (s *Store) ReadMeta(ctx context.Context, id wiki.PageID) (wiki.Metadata, error) {
+	return s.readMetaTyped(ctx, id)
+}
+
+// WriteMeta writes the .meta file for id (wiki.Store signature).
+func (s *Store) WriteMeta(ctx context.Context, id wiki.PageID, m wiki.Metadata, merge bool) error {
+	return s.writeMetaTyped(ctx, id, m, merge)
+}
+
+// readMetaFile is the storage-layer helper with the richer MetaData type.
+func (s *Store) readMetaFile(id wiki.PageID) (MetaData, error) {
 	path, err := metaFilePathWithConfig(s.dataDir, string(id), s.cfg)
 	if err != nil {
 		return MetaData{}, err
 	}
 	return ReadMetaFile(path)
-}
-
-// WriteMeta writes the .meta file for id.
-func (s *Store) WriteMeta(id wiki.PageID, m MetaData, mergeExisting bool) error {
-	path, err := metaFilePathWithConfig(s.dataDir, string(id), s.cfg)
-	if err != nil {
-		return err
-	}
-	return WriteMetaFile(path, m, mergeExisting)
 }
 
 // atomicWrite writes data to path with mode, creating parent directories.

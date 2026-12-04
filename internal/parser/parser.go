@@ -25,6 +25,13 @@ type Parser struct {
 // New creates a Parser with the given configuration.
 func New(cfg Config) *Parser { return &Parser{cfg: cfg} }
 
+// Config returns a copy of the parser configuration.
+func (p *Parser) Config() Config { return p.cfg }
+
+// SetConfig replaces the parser configuration. Callers must not render
+// concurrently while changing it.
+func (p *Parser) SetConfig(cfg Config) { p.cfg = cfg }
+
 // Render converts DokuWiki markup text into XHTML bytes matching the PHP
 // reference renderer for the configured environment.
 func (p *Parser) Render(text string) (string, Info) {

@@ -12,6 +12,8 @@ type RenderContext struct {
 	MediaSalt string
 	Lang      string
 	Direction string
+	// PageExists lets the renderer mark internal links to existing pages.
+	PageExists PageExistsFunc
 	// TOC thresholds (conf: toptoclevel, maxtoclevel, tocminheads).
 	TOPTocLevel int
 	MaxTocLevel int

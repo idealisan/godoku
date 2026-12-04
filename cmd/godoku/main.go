@@ -48,12 +48,13 @@ func main() {
 	})
 	renderer := &adapters.ParserRenderer{Parser: p, WithTOC: true}
 
-	webStore := &adapters.WebStore{Store: store, DataDir: store.DataDir()}
 	webHandler, err := web.NewHandler(web.Config{
-		Store:     webStore,
+		Store:     store,
 		Renderer:  renderer,
 		AssetsDir: *assetsDir,
 		BasePath:  *baseURL,
+		BaseURL:   *siteURL,
+		SiteURL:   *siteURL,
 		Title:     *title,
 		StartPage: *startPage,
 		HandlerError: func(_ http.ResponseWriter, _ *http.Request, err error) {
@@ -70,7 +71,7 @@ func main() {
 	apiConfig.Remote = true
 	apiConfig.RemoteUser = *remoteUser
 	apiConfig.RemoteUserGroup = os.Getenv("REMOTE_USER")
-	apiServer := &api.Server{Config: apiConfig, Store: store, Renderer: renderer}
+	apiServer := &api.Server{Config: apiConfig, Store: store, Renderer: &adapters.APIRenderer{Renderer: renderer}}
 
 	// The API server handles /lib/exe/{xmlrpc,jsonrpc}.php; everything else
 	// falls through to the web handler (page views and /lib/ static assets).
