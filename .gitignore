@@ -1,0 +1,20 @@
+# Binaries
+/godoku
+*.exe
+*.test
+
+# Go workspace / coverage
+go.work
+go.work.sum
+*.out
+coverage.txt
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local runtime data (never commit real wiki data)
+/data/
+/conf/local.php

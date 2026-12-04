@@ -25,9 +25,40 @@
 
 > 说明：字节级兼容是长期目标，实现过程中会以原版仓库的实际输出为基准逐步对齐。
 
+## 项目结构
+
+- `internal/wiki/` — 共享领域类型与接口（`Page`、`Store`、`Renderer`）
+- `internal/storage/` — DokuWiki 数据目录的文件格式兼容实现
+- `internal/parser/` — wiki 语法解析与 XHTML 渲染
+- `internal/api/` — XML-RPC / JSON-RPC 兼容接口
+- `internal/web/` — Web 页面与默认模板渲染
+- `cmd/godoku/` — 可执行 HTTP 服务
+- `docs/ROADMAP.md` — 兼容性路线图与分工
+
+## 开发方式
+
+各兼容层由独立分支并行推进，完成后合并到 `main`：
+
+| 分支 | 职责 |
+| --- | --- |
+| `agent/storage` | 文件存储与 PHP serialize 元数据格式 |
+| `agent/parser` | 语法解析与 XHTML 渲染 |
+| `agent/api` | XML-RPC / JSON-RPC 接口 |
+| `agent/web` | Web 页面与默认模板 |
+
+兼容性验证统一采用：用 PHP 原版生成 golden fixture，Go 实现逐字节对比。各包中若存在无法精确对齐的部分，会记录在对应 `KNOWN_GAPS.md` 中。
+
+## 构建与测试
+
+```bash
+go build ./...
+go test ./...
+go run ./cmd/godoku
+```
+
 ## 开发状态
 
-项目初始化中，后续将补充架构设计、构建方式与使用文档。
+项目骨架已建立，四个兼容层正在并行开发中。进展与差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`。
 
 ## License
 
