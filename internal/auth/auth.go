@@ -1,0 +1,320 @@
+// Package auth implements DokuWiki-compatible authentication and ACL checks.
+//
+// The behaviour mirrors inc/auth.php (auth_isMember, auth_aclcheck_cb,
+// auth_loadACL) and conf/dokuwiki.php defaults. It is intentionally free of
+// HTTP concerns: the current principal is read from the context populated by
+// adapters.PrincipalFromRequest, so the same Auth instance can serve both the
+// web and the remote API layers.
+package auth
+
+import (
+	"context"
+	"strings"
+	"unicode"
+
+	"github.com/idealisan/godoku/internal/wiki"
+)
+
+// Permission levels from inc/defines.php.
+const (
+	None   = 0
+	Read   = 1
+	Edit   = 2
+	Create = 4
+	Upload = 8
+	Delete = 16
+	Admin  = 255
+)
+
+// Config mirrors the authentication-related $conf values used by auth.php.
+type Config struct {
+	// UseACL enables ACL checks. When false CheckAccess always returns Upload
+	// (AUTH_UPLOAD), exactly like auth_quickaclcheck() with useacl=0.
+	UseACL bool
+	// Superuser / Manager are comma separated user/group rules, e.g.
+	// "john,@admin,doe,@roots". PHP defaults to "!!not set!!".
+	Superuser string
+	Manager   string
+	// CaseSensitive mirrors AuthPlugin::isCaseSensitive(). authplain's
+	// backend is case sensitive; DokuWiki's tests also cover the inverse.
+	CaseSensitive bool
+	// IDConfig controls cleanID() for user/group names and page IDs.
+	IDConfig IDConfig
+	// ACLFile is the path to conf/acl.auth.php. Empty disables ACL loading.
+	ACLFile string
+	// ACL may be supplied directly (one rule per line) instead of a file.
+	// Each line has the form "<id> <user|@group> <level> [# comment]".
+	ACL []string
+	// Users maps login names to their profile. It can be loaded from a
+	// conf/users.auth.php file with LoadUsers.
+	Users map[string]UserInfo
+}
+
+// UserInfo is the subset of a DokuWiki user record needed for WhoAmI and
+// remote API checks.
+type UserInfo struct {
+	Name   string
+	Mail   string
+	Groups []string
+}
+
+// Auth implements wiki.Auth.
+type Auth struct {
+	cfg   Config
+	acl   []aclRule
+	users map[string]UserInfo
+}
+
+// aclRule is one parsed ACL line (after %USER% / %GROUP% expansion).
+type aclRule struct {
+	id     string
+	member string
+	perm   int
+}
+
+var _ wiki.Auth = (*Auth)(nil)
+
+// New builds an Auth from cfg. ACL rules are loaded from cfg.ACLFile when set
+// and appended with cfg.ACL. A missing ACL file is not an error: PHP's
+// auth_loadACL() returns an empty array in that case.
+func New(cfg Config) (*Auth, error) {
+	users := make(map[string]UserInfo, len(cfg.Users))
+	for k, v := range cfg.Users {
+		users[k] = v
+	}
+	a := &Auth{cfg: cfg, users: users}
+	if cfg.ACLFile != "" {
+		lines, err := readACLFile(cfg.ACLFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.ACL = append(append([]string{}, cfg.ACL...), lines...)
+	}
+	for _, line := range cfg.ACL {
+		a.acl = append(a.acl, parseACL(line)...)
+	}
+	return a, nil
+}
+
+// cleanUser mirrors authplain's cleanUser(): replace ':', '/', ';' with the
+// separator character, then cleanID(). The default backend is case sensitive;
+// callers that use a case-insensitive backend should pass a lowercased value.
+func (a *Auth) cleanUser(s string) string {
+	if a.cfg.CaseSensitive {
+		// The default DokuWiki test backend (dokuwiki\test\mock\AuthPlugin)
+		// inherits the base class' identity cleanUser/cleanGroup. Keep names
+		// verbatim so case-sensitive matching follows auth_isMember()'s
+		// strict comparisons.
+		return s
+	}
+	s = strings.NewReplacer(":", "_", "/", "_", ";", "_").Replace(s)
+	return cleanID(s, a.cleanCfg())
+}
+
+func (a *Auth) cleanCfg() cleanIDConfig {
+	return cleanIDConfig{
+		sepChar:  a.cfg.IDConfig.SepChar,
+		useSlash: a.cfg.IDConfig.UseSlash,
+		deaccent: a.cfg.IDConfig.Deaccent,
+	}
+}
+
+// cleanGroup is identical to cleanUser for authplain.
+func (a *Auth) cleanGroup(s string) string { return a.cleanUser(s) }
+
+// normalize folds case when the backend is case insensitive.
+func (a *Auth) normalize(s string) string {
+	if a.cfg.CaseSensitive {
+		return s
+	}
+	// PhpString::strtolower() lowercases Unicode; unicode.ToLower covers the
+	// overwhelming majority of the relevant code points.
+	return strings.Map(unicode.ToLower, s)
+}
+
+// nameEncode mirrors auth_nameencode(): ASCII punctuation is percent-encoded
+// as two-digit lower-case hex; UTF-8 multibyte characters are left as-is.
+func nameEncode(name string) string {
+	if name == "%USER%" || name == "%GROUP%" {
+		return name
+	}
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x2f || (c >= 0x3a && c <= 0x40) || (c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7f) {
+			const hex = "0123456789abcdef"
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&0xf])
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// IsMember mirrors auth_isMember(): match a user and their groups against a
+// comma separated list of users and groups. "@ALL" always matches.
+func (a *Auth) IsMember(rule string, p wiki.Principal) bool {
+	user := a.cleanUser(a.normalize(p.User))
+	groups := make([]string, 0, len(p.Groups))
+	for _, g := range p.Groups {
+		groups = append(groups, a.cleanGroup(a.normalize(g)))
+	}
+	for _, member := range strings.Split(rule, ",") {
+		member = strings.TrimSpace(member)
+		if member == "" {
+			continue
+		}
+		if member == "@ALL" {
+			return true
+		}
+		member = a.normalize(member)
+		if strings.HasPrefix(member, "@") {
+			g := a.cleanGroup(strings.TrimPrefix(member, "@"))
+			for _, have := range groups {
+				if have == g {
+					return true
+				}
+			}
+			continue
+		}
+		if a.cleanUser(member) == user {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAdmin mirrors auth_isadmin(): superuser list only.
+func (a *Auth) IsAdmin(p wiki.Principal) bool {
+	return p.Admin || a.IsMember(a.cfg.Superuser, p)
+}
+
+// IsManager mirrors auth_ismanager(): superuser or manager list.
+func (a *Auth) IsManager(p wiki.Principal) bool {
+	return a.IsAdmin(p) || a.IsMember(a.cfg.Manager, p)
+}
+
+// WhoAmI returns the principal carried in ctx. When no principal is present
+// it returns an anonymous principal. adapters.PrincipalFromRequest stores one
+// on each request using the REMOTE_USER header / user database.
+func (a *Auth) WhoAmI(ctx context.Context) wiki.Principal {
+	if p, ok := principalFromContext(ctx); ok {
+		return a.decorate(p)
+	}
+	return wiki.Principal{}
+}
+
+func (a *Auth) decorate(p wiki.Principal) wiki.Principal {
+	if info, ok := a.users[p.User]; ok && len(p.Groups) == 0 {
+		p.Groups = append([]string{}, info.Groups...)
+	}
+	p.Admin = a.IsAdmin(p)
+	return p
+}
+
+// CheckAccess mirrors auth_aclcheck_cb(): exact page match first, then the
+// namespace hierarchy up to the root wildcard. With useacl=0 it returns
+// AUTH_UPLOAD (8) for everyone, matching auth_quickaclcheck().
+func (a *Auth) CheckAccess(ctx context.Context, id wiki.PageID, p wiki.Principal) int {
+	if !a.cfg.UseACL {
+		return Upload
+	}
+	p = a.decorate(p)
+	if a.IsAdmin(p) {
+		return Admin
+	}
+
+	user := a.cleanUser(a.normalize(p.User))
+	groups := []string{"@ALL"}
+	for _, g := range p.Groups {
+		g = a.cleanGroup(a.normalize(g))
+		groups = append(groups, "@"+nameEncode(g))
+	}
+	if user != "" {
+		groups = append(groups, nameEncode(user))
+	}
+
+	page := cleanID(string(id), a.cleanCfg())
+	perm := -1
+	for _, r := range a.acl {
+		if r.id != page {
+			continue
+		}
+		group := r.member
+		if group != "@ALL" && !a.cfg.CaseSensitive {
+			group = a.normalize(group)
+		}
+		if !containsString(groups, group) {
+			continue
+		}
+		level := r.perm
+		if level > Delete {
+			level = Delete
+		}
+		if level > perm {
+			perm = level
+		}
+	}
+	if perm > -1 {
+		return perm
+	}
+
+	ns := namespace(page)
+	path := ns + ":*"
+	if ns == "" {
+		path = "*"
+	}
+	for {
+		for _, r := range a.acl {
+			if r.id != path {
+				continue
+			}
+			group := r.member
+			if group != "@ALL" && !a.cfg.CaseSensitive {
+				group = a.normalize(group)
+			}
+			if !containsString(groups, group) {
+				continue
+			}
+			level := r.perm
+			if level > Delete {
+				level = Delete
+			}
+			if level > perm {
+				perm = level
+			}
+		}
+		if perm != -1 {
+			return perm
+		}
+		if path == "*" {
+			// No matching ACL setup at all: PHP denies everyone.
+			return None
+		}
+		ns = namespace(ns)
+		if ns == "" {
+			path = "*"
+		} else {
+			path = ns + ":*"
+		}
+	}
+}
+
+// namespace mirrors getNS(): the part before the final colon, or "".
+func namespace(id string) string {
+	if i := strings.LastIndexByte(id, ':'); i >= 0 {
+		return id[:i]
+	}
+	return ""
+}
+
+func containsString(haystack []string, needle string) bool {
+	for _, s := range haystack {
+		if s == needle {
+			return true
+		}
+	}
+	return false
+}
