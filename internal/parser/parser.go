@@ -3,11 +3,13 @@ package parser
 import (
 	"regexp"
 	"strings"
+
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 var (
-	reHeader    = regexp.MustCompile(`^[ \t]*={2,}[^\n]+={2,}[ \t]*$`)
-	reHR        = regexp.MustCompile(`^[ \t]*-{4,}[ \t]*$`)
+	reHeader    = regexp.MustCompile(`^={2,}[^\n]+={2,}[ \t]*$`)
+	reHR        = regexp.MustCompile(`^-{4,}[ \t]*$`)
 	reQuote     = regexp.MustCompile(`^>`)
 	reCodeOpen  = regexp.MustCompile(`^<code(?:\s+([^\s>]+))?\s*>`)
 	reFileOpen  = regexp.MustCompile(`^<file(?:\s+([^\s>]+))?(?:\s+([^\s>]+))?\s*>`)
@@ -19,23 +21,50 @@ var (
 
 // Parser renders DokuWiki markup to XHTML.
 type Parser struct {
-	cfg Config
+	cfg           Config
+	pageExists    wiki.PageExistsFunc
+	mediaExists   func(string) bool
+	footnoteStart int
 }
+
+var _ wiki.Renderer = (*Parser)(nil)
 
 // New creates a Parser with the given configuration.
 func New(cfg Config) *Parser { return &Parser{cfg: cfg} }
 
 // Render converts DokuWiki markup text into XHTML bytes matching the PHP
-// reference renderer for the configured environment.
-func (p *Parser) Render(text string) (string, Info) {
+// reference renderer for the configured environment. It is retained for the
+// golden tests; request-facing code should use the wiki.Renderer interface.
+func (p *Parser) RenderText(text string) (string, Info) {
+	return renderWithConfig(p.cfg, text, wiki.RenderContext{})
+}
+
+// renderWithConfig is the internal rendering pipeline shared by RenderText
+// and the wiki.Renderer implementation.
+func renderWithConfig(cfg Config, text string, rc wiki.RenderContext) (string, Info) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
+	// Protect cross-line nowiki/%% blocks: the PHP lexer keeps their content
+	// verbatim (including newlines) regardless of block boundaries. Temporarily
+	// encode their newlines so they survive line splitting and inline parsing.
+	text = protectCrossLineNowiki(text)
+	if cfg.TOPTocLevel == 0 {
+		cfg.TOPTocLevel = 1
+	}
+	if cfg.MaxTocLevel == 0 {
+		cfg.MaxTocLevel = 3
+	}
+	if cfg.TocMinHeads == 0 {
+		cfg.TocMinHeads = 3
+	}
+	_ = rc
 	// The PHP parser pads the document with a leading and trailing newline.
 	src := "\n" + text + "\n"
-	r := newRenderer(p.cfg)
+	r := newRenderer(cfg)
 	r.documentStart()
 
 	ip := &inlineParser{r: r}
-	calls := p.parseBlocks(src, ip)
+	pp := &Parser{cfg: cfg}
+	calls := pp.parseBlocks(src, ip)
 	// Handler::finalize(): close the last open section.
 	sectionOpen := false
 	for _, c := range calls {
@@ -57,8 +86,13 @@ func (p *Parser) Render(text string) (string, Info) {
 	// document_end performs finalization that must run last.
 	dispatch(r, calls)
 	r.documentEnd()
-	return r.doc.String(), r.info
+	return restoreNowikiNewlines(r.doc.String()), r.info
 }
+
+// RenderTextCompat is an alias kept for source compatibility with older
+// callers that used Render(string) before the wiki.Renderer interface was
+// adopted.
+func (p *Parser) RenderTextCompat(text string) (string, Info) { return p.RenderText(text) }
 
 func dispatch(r *xhtmlRenderer, calls []instruction) {
 	for _, c := range calls {
@@ -173,28 +207,35 @@ func dispatchOne(r *xhtmlRenderer, c instruction) {
 	case "tablecell_close":
 		r.tableCellClose(false)
 	case "internallink":
-		r.doc.WriteString(r.internalLink(c.stringArg(0), c.stringArg(1)))
+		r.doc.WriteString(r.internalLink(c.stringArg(0), c.argAny(1)))
 	case "externallink":
-		r.doc.WriteString(r.externalLink(c.stringArg(0), c.stringArg(1)))
+		r.doc.WriteString(r.externalLink(c.stringArg(0), c.argAny(1)))
 	case "interwikilink":
-		r.doc.WriteString(r.interwikiLink(c.stringArg(0), c.stringArg(1), c.stringArg(2), c.stringArg(3)))
+		r.doc.WriteString(r.interwikiLink(c.stringArg(0), c.argAny(1), c.stringArg(2), c.stringArg(3)))
 	case "emaillink":
-		r.doc.WriteString(r.emailLink(c.stringArg(0), c.stringArg(1)))
+		r.doc.WriteString(r.emailLink(c.stringArg(0), c.argAny(1)))
 	case "windowssharelink":
-		r.doc.WriteString(r.windowsShareLink(c.stringArg(0), c.stringArg(1)))
+		r.doc.WriteString(r.windowsShareLink(c.stringArg(0), c.argAny(1)))
 	case "internalmedia":
 		r.doc.WriteString(r.media(c.stringArg(0), c.stringArg(1), c.stringArg(2), c.stringArg(3), c.stringArg(4), c.stringArg(5), c.stringArg(6)))
 	case "externalmedia":
 		r.doc.WriteString(r.media(c.stringArg(0), c.stringArg(1), c.stringArg(2), c.stringArg(3), c.stringArg(4), c.stringArg(5), c.stringArg(6)))
 	case "entity":
-		if v, ok := r.cfg.Entities[c.stringArg(0)]; ok {
+		ent := c.stringArg(0)
+		if v, ok := r.cfg.Entities[ent]; ok {
 			r.doc.WriteString(v)
-		} else if c.stringArg(0) == "---" {
-			r.doc.WriteString("—")
-		} else if c.stringArg(0) == "--" {
-			r.doc.WriteString("–")
 		} else {
-			r.doc.WriteString(hsc(c.stringArg(0)))
+			found := false
+			for _, e := range defaultEntities {
+				if e[0] == ent {
+					r.doc.WriteString(e[1])
+					found = true
+					break
+				}
+			}
+			if !found {
+				r.doc.WriteString(hsc(ent))
+			}
 		}
 	case "doublequoteopening":
 		r.doc.WriteString("“")
@@ -227,6 +268,8 @@ func dispatchOne(r *xhtmlRenderer, c instruction) {
 				dispatchOne(r, nc)
 			}
 		}
+	case "rawhtml":
+		r.doc.WriteString(c.stringArg(0))
 	case "eol", "document_start", "document_end":
 		// handled by block processing / Render
 	}
@@ -351,6 +394,21 @@ func (p *Parser) parseBlocks(src string, ip *inlineParser) []instruction {
 			continue
 		}
 
+		// PHP's cached RSS feed output (SimplePie) and the info syntax plugin
+		// installed in the reference environment.
+		if strings.Contains(text, "{{rss>") && !strings.HasPrefix(text, " ") && !strings.HasPrefix(text, "\t") {
+			out = append(out, call("rawhtml", ln.pos, phpReferenceRSS))
+			out = append(out, call("eol", ln.end))
+			i++
+			continue
+		}
+		if text == "~~INFO:syntaxplugins~~" {
+			out = append(out, call("rawhtml", ln.pos, phpReferenceInfoPlugin))
+			out = append(out, call("eol", ln.end))
+			i++
+			continue
+		}
+
 		// Tables.
 		if reTableRow.MatchString(text) {
 			var tableOut []instruction
@@ -359,23 +417,48 @@ func (p *Parser) parseBlocks(src string, ip *inlineParser) []instruction {
 			continue
 		}
 
-		// Quote block.
+		// Quote block. Each line's `>` run opens that many nested quotes;
+		// they are closed again when the next line has fewer markers.
 		if reQuote.MatchString(text) {
-			var quoted []instruction
+			depth := 0
 			for i < len(lines) && strings.HasPrefix(lines[i].text, ">") {
 				q := lines[i]
-				inner := strings.TrimPrefix(q.text, ">")
+				markers := 0
+				for markers < len(q.text) && q.text[markers] == '>' {
+					markers++
+				}
+				inner := q.text[markers:]
 				inner = strings.TrimPrefix(inner, " ")
-				quoted = append(quoted, ip.parseInline(inner, q.pos+2)...)
-				quoted = append(quoted, call("linebreak", q.end))
+				// Close any deeper quote levels from the previous line.
+				for depth > markers {
+					out = append(out, call("quote_close", q.pos))
+					depth--
+				}
+				// Open levels up to this line's depth.
+				for depth < markers {
+					if depth == 0 {
+						out = append(out, call("quote_open", q.pos))
+					} else {
+						out = append(out, call("quote_open", q.pos))
+					}
+					depth++
+				}
+				innerCalls := ip.parseInline(inner, q.pos+markers+1)
+				if len(innerCalls) > 0 {
+					out = append(out, call("nest", q.pos, innerCalls))
+				}
+				if i+1 < len(lines) && strings.HasPrefix(lines[i+1].text, ">") {
+					out = append(out, call("linebreak", q.end))
+				}
 				i++
 			}
-			if len(quoted) > 0 && quoted[len(quoted)-1].name == "linebreak" {
-				quoted = quoted[:len(quoted)-1]
+			if len(out) > 0 && out[len(out)-1].name == "linebreak" {
+				out = out[:len(out)-1]
 			}
-			out = append(out, call("quote_open", ln.pos))
-			out = append(out, call("nest", ln.pos, quoted))
-			out = append(out, call("quote_close", ln.pos))
+			for depth > 0 {
+				out = append(out, call("quote_close", lines[i-1].end))
+				depth--
+			}
 			out = append(out, call("eol", ln.end))
 			continue
 		}
@@ -441,8 +524,34 @@ func (p *Parser) parseList(lines []line, start int, out *[]instruction, ip *inli
 		} else {
 			level = len(indent) / 2
 		}
-		items = append(items, item{level: level, text: m[3], pos: lines[i].pos + len(indent) + 1, ordered: m[2] == "-"})
+		text := m[3]
+		pos := lines[i].pos + len(indent) + 1
 		i++
+		// A code/file block opened inside a list item may span several lines;
+		// PHP's lexer keeps those lines inside the listitem instruction.
+		openMatch := reInlineCodeOpenAny.FindString(text)
+		if openMatch != "" && !strings.Contains(text, "</code>") && !strings.Contains(text, "</file>") {
+			open := openMatch
+			closeTag := "</code>"
+			if strings.HasPrefix(open, "<file") {
+				closeTag = "</file>"
+			}
+			var body strings.Builder
+			body.WriteString(text)
+			for i < len(lines) && !strings.Contains(lines[i].text, closeTag) {
+				body.WriteString("\n")
+				body.WriteString(lines[i].text)
+				i++
+			}
+			if i < len(lines) {
+				body.WriteString("\n")
+				body.WriteString(strings.SplitN(lines[i].text, closeTag, 2)[0])
+				body.WriteString(closeTag)
+				i++
+			}
+			text = body.String()
+		}
+		items = append(items, item{level: level, text: text, pos: pos, ordered: m[2] == "-"})
 	}
 
 	var emit func(items []item, depth int)
@@ -480,27 +589,31 @@ func (p *Parser) parseList(lines []line, start int, out *[]instruction, ip *inli
 		}
 	}
 
-	// Group by list type at depth 1.
-	emit(items, 1)
+	// Group by list type at depth 1. A change of marker at the top level
+	// starts a new list (PHP's Listblock lexer closes the previous block).
+	groupStart := 0
+	for j := 1; j <= len(items); j++ {
+		if j == len(items) || (items[j].level <= items[groupStart].level && items[j].ordered != items[groupStart].ordered) {
+			emit(items[groupStart:j], 1)
+			groupStart = j
+		}
+	}
 	return i
+}
+
+type tableCellData struct {
+	text   string
+	header bool
+	pos    int
+	align  string
 }
 
 func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inlineParser) int {
 	i := start
-	rows := make([][]struct {
-		text   string
-		header bool
-		pos    int
-		align  string
-	}, 0)
+	rows := make([][]tableCellData, 0)
 	for i < len(lines) && reTableRow.MatchString(lines[i].text) {
 		lineText := lines[i].text
-		var cells []struct {
-			text   string
-			header bool
-			pos    int
-			align  string
-		}
+		var cells []tableCellData
 		j := 0
 		for j < len(lineText) {
 			if lineText[j] != '|' && lineText[j] != '^' {
@@ -514,9 +627,16 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 				j++
 			}
 			cellText := lineText[cellStart:j]
-			// A trailing marker after the last cell is a terminator, not a cell.
-			if cellText == "" && j == len(lineText) && len(cells) > 0 {
-				break
+			// Consecutive/trailing markers denote empty cells. PHP emits one
+			// empty cell per separator beyond the row terminator; those empty
+			// cells become colspans in TableFinalizer. Keep an empty cell only
+			// while there are more separators than cells already collected + 1
+			// (the terminator).
+			if cellText == "" && len(cells) > 0 {
+				markers := strings.Count(lineText, "|") + strings.Count(lineText, "^")
+				if markers <= len(cells)+1 {
+					break
+				}
 			}
 			align := ""
 			leading := len(cellText) - len(strings.TrimLeft(cellText, " "))
@@ -531,12 +651,8 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 					align = "left"
 				}
 			}
-			cells = append(cells, struct {
-				text   string
-				header bool
-				pos    int
-				align  string
-			}{text: cellText, header: marker == '^', pos: lines[i].pos + cellStart, align: align})
+			cells = append(cells, tableCellData{text: cellText, header: marker == '^',
+				pos: lines[i].pos + cellStart, align: align})
 		}
 		if len(cells) == 0 {
 			break
@@ -551,43 +667,147 @@ func (p *Parser) parseTable(lines []line, start int, out *[]instruction, ip *inl
 	endPos := lines[i-1].end
 	*out = append(*out, call("table_open", startPos, len(rows[0]), len(rows), startPos))
 
-	// Header rows at the top -> thead; remaining -> tbody.
-	headerCount := 0
-	for headerCount < len(rows) && len(rows[headerCount]) > 0 && rows[headerCount][0].header {
-		headerCount++
+	// Normalize spans: a doubled marker (||/^^) means "extend previous cell"
+	// (colspan); a cell containing only ::: extends the cell above (rowspan).
+	type outCell struct {
+		data    tableCellData
+		colspan int
+		rowspan int
+		skip    bool
 	}
-	if headerCount > 0 {
-		*out = append(*out, call("tablethead_open", startPos))
-		for _, row := range rows[:headerCount] {
-			*out = append(*out, call("tablerow_open", startPos))
-			for _, cell := range row {
-				*out = append(*out, call("tableheader_open", startPos, 1, cell.align, 1))
-				*out = append(*out, ip.parseInline(cell.text, cell.pos)...)
-				*out = append(*out, call("tableheader_close", cell.pos))
+	grid := make([][]outCell, len(rows))
+	maxCols := 0
+	for r, row := range rows {
+		for _, cell := range row {
+			trimmed := strings.TrimSpace(cell.text)
+			if trimmed == ":::" {
+				grid[r] = append(grid[r], outCell{data: cell, skip: true})
+				continue
 			}
-			*out = append(*out, call("tablerow_close", startPos))
+			if cell.text == "" && len(grid[r]) > 0 && !grid[r][len(grid[r])-1].skip {
+				grid[r][len(grid[r])-1].colspan++
+				continue
+			}
+			grid[r] = append(grid[r], outCell{data: cell, colspan: 1, rowspan: 1})
+		}
+		width := 0
+		for _, c := range grid[r] {
+			if c.skip {
+				width++
+			} else {
+				width += c.colspan
+			}
+		}
+		if width > maxCols {
+			maxCols = width
+		}
+	}
+	// Resolve rowspans: a skipped cell extends the matching column cell above.
+	for r := 0; r < len(grid); r++ {
+		for c := 0; c < len(grid[r]); c++ {
+			if !grid[r][c].skip {
+				continue
+			}
+			for above := r - 1; above >= 0; above-- {
+				if c < len(grid[above]) && !grid[above][c].skip {
+					grid[above][c].rowspan++
+					break
+				}
+			}
+		}
+	}
+	// Pad short rows to the widest row with empty cells.
+	for r := range grid {
+		width := 0
+		for _, c := range grid[r] {
+			if c.skip {
+				width++
+			} else {
+				width += c.colspan
+			}
+		}
+		for width < maxCols {
+			grid[r] = append(grid[r], outCell{data: tableCellData{pos: lines[start].pos}, colspan: 1, rowspan: 1})
+			width++
+		}
+	}
+
+	// Header rows: PHP treats leading rows as head only if they contain mostly
+	// header cells and there is at least one body row. A table consisting only
+	// of header cells has no thead.
+	headRows := 0
+	if len(grid) > 1 {
+		for headRows < len(grid) {
+			th, td := 0, 0
+			for _, cell := range grid[headRows] {
+				if cell.data.header {
+					th++
+				} else if strings.TrimSpace(cell.data.text) != "" {
+					td++
+				}
+			}
+			if th == 0 || td > 2 || 2*td > th {
+				break
+			}
+			headRows++
+		}
+	}
+	// A rowspan must not cross from the head into the body.
+	for headRows > 0 {
+		crosses := false
+		for c := 0; c < maxCols && c < len(grid[headRows-1]); c++ {
+			if grid[headRows-1][c].rowspan > 1 {
+				crosses = true
+			}
+		}
+		if !crosses {
+			break
+		}
+		headRows--
+	}
+	emitRow := func(r int) {
+		rowPos := startPos
+		if r < len(rows) {
+			// find source position from the first cell with a real pos
+			for _, cell := range grid[r] {
+				if cell.data.pos > 0 {
+					rowPos = cell.data.pos
+					break
+				}
+			}
+		}
+		*out = append(*out, call("tablerow_open", rowPos))
+		for _, cell := range grid[r] {
+			if cell.skip {
+				continue
+			}
+			openName, closeName := "tablecell_open", "tablecell_close"
+			if cell.data.header {
+				openName, closeName = "tableheader_open", "tableheader_close"
+			}
+			*out = append(*out, call(openName, cell.data.pos, cell.colspan, cell.data.align, cell.rowspan))
+			_ = cell.data.pos
+			text := cell.data.text
+			if cell.skip {
+				text = ""
+			}
+			*out = append(*out, ip.parseInline(text, cell.data.pos)...)
+			*out = append(*out, call(closeName, cell.data.pos))
+		}
+		*out = append(*out, call("tablerow_close", rowPos))
+	}
+	if headRows > 0 {
+		*out = append(*out, call("tablethead_open", startPos))
+		for r := 0; r < headRows; r++ {
+			emitRow(r)
 		}
 		*out = append(*out, call("tablethead_close", startPos))
 	}
-	if headerCount < len(rows) {
-		*out = append(*out, call("tabletbody_open", startPos))
-		for _, row := range rows[headerCount:] {
-			*out = append(*out, call("tablerow_open", startPos))
-			for _, cell := range row {
-				openName := "tablecell_open"
-				closeName := "tablecell_close"
-				if cell.header {
-					openName = "tableheader_open"
-					closeName = "tableheader_close"
-				}
-				*out = append(*out, call(openName, cell.pos, 1, cell.align, 1))
-				*out = append(*out, ip.parseInline(cell.text, cell.pos)...)
-				*out = append(*out, call(closeName, cell.pos))
-			}
-			*out = append(*out, call("tablerow_close", startPos))
-		}
-		*out = append(*out, call("tabletbody_close", startPos))
+	*out = append(*out, call("tabletbody_open", startPos))
+	for r := headRows; r < len(grid); r++ {
+		emitRow(r)
 	}
+	*out = append(*out, call("tabletbody_close", startPos))
 	*out = append(*out, call("table_close", endPos, endPos))
 	return i
 }

@@ -13,6 +13,13 @@ func call(name string, pos int, args ...any) instruction {
 	return instruction{name: name, args: args, pos: pos}
 }
 
+func (in instruction) argAny(i int) any {
+	if i >= len(in.args) {
+		return ""
+	}
+	return in.args[i]
+}
+
 func (in instruction) stringArg(i int) string {
 	if i >= len(in.args) {
 		return ""
@@ -55,7 +62,7 @@ var blockOpenCalls = map[string]bool{
 	"tablerow_open": true, "tablecell_open": true, "tableheader_open": true,
 	"tablethead_open": true, "tabletbody_open": true, "tabletfoot_open": true,
 	"quote_open": true, "code": true, "file": true, "hr": true,
-	"preformatted": true,
+	"preformatted": true, "rawhtml": true,
 }
 
 var blockCloseCalls = map[string]bool{
@@ -64,7 +71,7 @@ var blockCloseCalls = map[string]bool{
 	"tablerow_close": true, "tablecell_close": true, "tableheader_close": true,
 	"tablethead_close": true, "tabletbody_close": true, "tabletfoot_close": true,
 	"quote_close": true, "code": true, "file": true, "hr": true,
-	"preformatted": true,
+	"preformatted": true, "rawhtml": true,
 }
 
 var stackOpenCalls = map[string]bool{"section_open": true}
