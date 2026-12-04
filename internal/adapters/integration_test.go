@@ -108,10 +108,12 @@ func golden(t *testing.T, name string) string {
 // those fields keeps the comparison byte-for-byte for every other byte.
 var (
 	reSeed    = regexp.MustCompile(`(tseed=)[0-9a-f]+`)
-	reTask    = regexp.MustCompile(`(taskrunner\.php\?id=[^&]+&)[0-9]+`)
+	reTask    = regexp.MustCompile(`(taskrunner\.php\?id=[^&]+&(?:amp;)?)[0-9]+`)
 	reTimeTag = regexp.MustCompile(`<time datetime="[^"]+">[^<]*</time>`)
 	reRev     = regexp.MustCompile(`(name="rev" value=")[0-9]+(")`)
 	reHost    = regexp.MustCompile(`https?://[^/"']+`)
+	reEditor  = regexp.MustCompile(`by <bdi>[^<]*</bdi>`)
+	reLock    = regexp.MustCompile(` · Currently locked by: <bdi>[^<]*</bdi>`)
 )
 
 func normalizeVolatile(s string) string {
@@ -120,9 +122,10 @@ func normalizeVolatile(s string) string {
 	s = reTimeTag.ReplaceAllString(s, `<time datetime="TIME">TIME</time>`)
 	s = reRev.ReplaceAllString(s, "${1}REV${2}")
 	s = reHost.ReplaceAllString(s, "http://HOST")
-	// The docInfo line varies with lock state; keep the structure but drop
-	// the volatile suffix after the formatted date.
-	s = strings.ReplaceAll(s, " (external edit)", "")
+	// The docInfo line varies with lock state and with the changelog author.
+	s = reLock.ReplaceAllString(s, "")
+	s = reEditor.ReplaceAllString(s, "by <bdi>EDITOR</bdi>")
+	s = strings.ReplaceAll(s, "(external edit)", "by <bdi>EDITOR</bdi>")
 	return s
 }
 
@@ -210,12 +213,15 @@ func TestEndToEndPutPageUpdatesStore(t *testing.T) {
 	if meta.Summary != "e2e summary" {
 		t.Errorf("meta summary = %q, want %q", meta.Summary, "e2e summary")
 	}
-	revs, err := srv.Store.ListRevisions(context.Background(), wiki.PageID(id))
+	// A newly created page has a changelog entry but no attic revision;
+	// attic files are written when an existing page is edited.
+	changes := filepath.Join(cfg.DataDir, "meta", "wiki", "integration_put.changes")
+	data, err := os.ReadFile(changes)
 	if err != nil {
-		t.Fatalf("ListRevisions: %v", err)
+		t.Fatalf("putPage did not write a changelog: %v", err)
 	}
-	if len(revs) == 0 {
-		t.Error("putPage did not create a changelog/attic revision")
+	if !strings.Contains(string(data), "e2e summary") {
+		t.Errorf("changelog = %q, want it to contain the summary", data)
 	}
 }
 
