@@ -95,6 +95,44 @@ func TestCheckAccessGolden(t *testing.T) {
 	}
 }
 
+func TestCheckAccessWildcardGolden(t *testing.T) {
+	// Emulates ACL lines after auth_loadACL() expands wildcards for
+	// REMOTE_USER=jill with groups [admin] (golden from PHP auth_aclcheck).
+	a, err := New(Config{
+		UseACL:        true,
+		Superuser:     "john",
+		CaseSensitive: true,
+		ACL: []string{
+			"*               @ALL        1",
+			"users:*         @ALL        1",
+			"users:%USER%:*  %USER%      16",
+			"groups:*        @ALL        1",
+			"groups:%GROUP%:* %GROUP%     16",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		id     string
+		user   string
+		groups []string
+		want   int
+	}{
+		{"users:jill:doc", "jill", []string{"admin"}, 16},
+		{"users:jill:doc", "jack", nil, 1},
+		{"groups:admin:doc", "jill", []string{"admin"}, 16},
+		{"groups:user:doc", "jill", []string{"admin"}, 1},
+	}
+	ctx := context.Background()
+	for _, tc := range cases {
+		p := wiki.Principal{User: tc.user, Groups: tc.groups}
+		if got := a.CheckAccess(ctx, wiki.PageID(tc.id), p); got != tc.want {
+			t.Errorf("CheckAccess(%q, %q, %v) = %d, want %d", tc.id, tc.user, tc.groups, got, tc.want)
+		}
+	}
+}
+
 func TestUseACLDisabledReturnsUpload(t *testing.T) {
 	a, err := New(Config{UseACL: false})
 	if err != nil {

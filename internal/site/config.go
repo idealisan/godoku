@@ -76,6 +76,10 @@ type Config struct {
 	Sidebar string
 	// RelNofollow mirrors $conf['relnofollow'].
 	RelNofollow bool
+	// TCSSeed / TJQuerySeed override the CSS/JS cache seeds in templates.
+	// Empty means derived from the assets (PHP default).
+	TCSSeed     string
+	TJQuerySeed string
 	// Now makes volatile template fields deterministic in tests.
 	Now func() time.Time
 }

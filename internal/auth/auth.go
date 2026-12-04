@@ -237,8 +237,11 @@ func (a *Auth) CheckAccess(ctx context.Context, id wiki.PageID, p wiki.Principal
 	}
 
 	page := cleanID(string(id), a.cleanCfg())
+	// auth_loadACL() expands %USER% / %GROUP% wildcards at load time. We
+	// expand them per principal so one Auth instance can serve all users.
+	rules := a.rulesFor(p, user)
 	perm := -1
-	for _, r := range a.acl {
+	for _, r := range rules {
 		if r.id != page {
 			continue
 		}
@@ -267,7 +270,7 @@ func (a *Auth) CheckAccess(ctx context.Context, id wiki.PageID, p wiki.Principal
 		path = "*"
 	}
 	for {
-		for _, r := range a.acl {
+		for _, r := range rules {
 			if r.id != path {
 				continue
 			}
@@ -300,6 +303,56 @@ func (a *Auth) CheckAccess(ctx context.Context, id wiki.PageID, p wiki.Principal
 			path = ns + ":*"
 		}
 	}
+}
+
+// rulesFor expands the %USER% / %GROUP% wildcards from auth_loadACL() for a
+// single request principal.
+func (a *Auth) rulesFor(p wiki.Principal, encodedUser string) []aclRule {
+	if !strings.Contains(strings.Join(aclRuleStrings(a.acl), "\n"), "%") {
+		return a.acl
+	}
+	user := p.User
+	groups := p.Groups
+	rawUser := cleanID(strings.NewReplacer(":", "_", "/", "_", ";", "_").Replace(user), a.cleanCfg())
+	var out []aclRule
+	for _, r := range a.acl {
+		if strings.Contains(r.id, "%USER%") || strings.Contains(r.member, "%USER%") {
+			if user == "" {
+				continue
+			}
+		}
+		if strings.Contains(r.id, "%GROUP%") && len(groups) == 0 {
+			continue
+		}
+		if strings.Contains(r.member, "%GROUP%") && len(groups) == 0 {
+			continue
+		}
+		if strings.Contains(r.id, "%GROUP%") {
+			for _, g := range groups {
+				clean := cleanID(g, a.cleanCfg())
+				out = append(out, aclRule{
+					id:     strings.ReplaceAll(r.id, "%GROUP%", clean),
+					member: strings.ReplaceAll(r.member, "%GROUP%", "@"+nameEncode(clean)),
+					perm:   r.perm,
+				})
+			}
+			continue
+		}
+		out = append(out, aclRule{
+			id:     strings.ReplaceAll(strings.ReplaceAll(r.id, "%USER%", rawUser), "%GROUP%", ""),
+			member: strings.ReplaceAll(strings.ReplaceAll(r.member, "%USER%", encodedUser), "%GROUP%", ""),
+			perm:   r.perm,
+		})
+	}
+	return out
+}
+
+func aclRuleStrings(rules []aclRule) []string {
+	out := make([]string, len(rules))
+	for i, r := range rules {
+		out[i] = r.id + "\t" + r.member
+	}
+	return out
 }
 
 // namespace mirrors getNS(): the part before the final colon, or "".
