@@ -1,0 +1,5 @@
+Use %%**not bold**%% and <nowiki>//not italic//</nowiki> here.
+
+HTML & API & FAQ are acronyms. 640*480 is a multiply entity.
+
+A "quoted word" and -- dashes --- here.

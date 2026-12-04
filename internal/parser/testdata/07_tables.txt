@@ -1,0 +1,9 @@
+^ Header 1 ^ Header 2 ^
+| cell 1 | cell 2 |
+| cell 3 | cell 4 |
+
+|a|b|c|
+|1|2|3|
+
+^ h1 ^ h2 ^ h3 ^ h4 ^ h5 ^
+| a | b | c | d | e |

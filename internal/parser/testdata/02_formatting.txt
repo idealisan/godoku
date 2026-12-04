@@ -1,0 +1,7 @@
+**bold**, //italic//, __underlined__, ''monospace'' and a **__//''mix''//__** end.
+
+<sub>sub</sub> <sup>sup</sup> <del>deleted</del>.
+
+Forced line break\\ here and at end\\
+
+This is & ampersand <tag> "quote" 'single'.
