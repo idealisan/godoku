@@ -5,50 +5,20 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
+	"net/http"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/idealisan/godoku/internal/phpcompat"
+	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
-// cleanID mirrors DokuWiki's cleanID() for the default configuration
-// (sepchar '_', deaccent 1, useslash 0). It handles the common ASCII cases
-// exactly; full Unicode de-accenting is delegated to the storage layer's
-// own normalization (see KNOWN_GAPS.md).
-func cleanID(raw string) string {
-	id := strings.TrimSpace(strings.ToLower(raw))
-	id = strings.ReplaceAll(id, ";", "_")
-	id = strings.ReplaceAll(id, "/", "_")
-	var b strings.Builder
-	for _, r := range id {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == ':', r == '_', r == '-', r == '.':
-			b.WriteRune(r)
-		case r >= 'A' && r <= 'Z':
-			b.WriteRune(r + ('a' - 'A'))
-		default:
-			// Non-ASCII characters are kept; a future revision can apply the
-			// full Utf8\Clean table. Keeping them is closer than dropping them.
-			b.WriteRune(r)
-		}
-	}
-	id = b.String()
-	id = collapse(id, '_')
-	id = collapse(id, ':')
-	id = strings.Trim(id, ":._-")
-	id = strings.ReplaceAll(id, ":_", ":")
-	id = strings.ReplaceAll(id, "_:", ":")
-	id = strings.ReplaceAll(id, ".-", ".")
-	id = strings.ReplaceAll(id, "-.", ".")
-	return id
-}
-
-func collapse(s string, sep byte) string {
-	for strings.Contains(s, string([]byte{sep, sep})) {
-		s = strings.ReplaceAll(s, string([]byte{sep, sep}), string(sep))
-	}
-	return s
-}
+// cleanID mirrors DokuWiki's cleanID() using the shared PHP-compatible ID
+// implementation (full Unicode de-accenting, not an ASCII approximation).
+func cleanID(raw string) string { return storage.CleanID(raw) }
 
 // checkPage mirrors ApiCore::checkPage().
 func checkPage(ctx context.Context, s *Server, id string, rev int64, existCheck bool, minAccess int) (wiki.PageID, error) {
@@ -57,113 +27,578 @@ func checkPage(ctx context.Context, s *Server, id string, rev int64, existCheck 
 		return "", &RemoteError{Code: 131, Message: "Empty or invalid page ID given"}
 	}
 	if existCheck {
-		if rev != 0 {
-			// Revisions are not supported by wiki.Store yet; treat a
-			// non-current revision as missing (matches PHP's error 121).
-			return "", &RemoteError{Code: 121, Message: "The requested page (revision) does not exist"}
-		}
-		ok, err := s.Store.PageExists(ctx, wiki.PageID(cleaned))
+		exists, err := s.Store.PageExists(ctx, wiki.PageID(cleaned), rev)
 		if err != nil {
 			return "", &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 		}
-		if !ok {
+		if !exists {
 			return "", &RemoteError{Code: 121, Message: "The requested page (revision) does not exist"}
 		}
 	}
-	// ACL constants: AUTH_NONE=0, AUTH_READ=1, AUTH_EDIT=2, AUTH_CREATE=4.
-	// The in-memory store assumes full permissions for now.
-	_ = minAccess
+	if minAccess > 0 && s.Auth != nil {
+		p := currentPrincipal(ctx, s)
+		if perm := s.Auth.CheckAccess(ctx, wiki.PageID(cleaned), p); perm < minAccess {
+			verbs := map[int]string{1: "read", 2: "edit", 4: "create", 8: "upload", 16: "delete"}
+			verb := verbs[minAccess]
+			if verb == "" {
+				verb = "access"
+			}
+			return "", &AccessDeniedError{RemoteError{
+				Code: 111, Message: fmt.Sprintf("You are not allowed to %s this page", verb),
+			}}
+		}
+	}
 	return wiki.PageID(cleaned), nil
 }
 
-// sGetPageText implements core.getPage: the raw wiki syntax of a page.
-// A missing page returns the empty string (pageTemplate is not available yet).
-func sGetPageText(ctx context.Context, args []Value) (Value, error) {
+// currentPrincipal returns the request's authenticated principal: REMOTE_USER
+// plus the groups supplied by wiki.Auth.WhoAmI(). The old Config fields
+// RemoteUserGroup/UserGroups were an ambiguous mix and have been removed.
+func currentPrincipal(ctx context.Context, s *Server) wiki.Principal {
+	user, present := remoteUser(ctx)
+	var p wiki.Principal
+	if s.Auth != nil {
+		p = s.Auth.WhoAmI(ctx)
+	}
+	if present {
+		p.User = user
+	}
+	return p
+}
+
+func pageInfo(ctx context.Context, s *Server, id wiki.PageID, rev int64) wiki.PageInfo {
+	info, err := s.Store.PageInfo(ctx, id)
+	if err != nil {
+		return wiki.PageInfo{ID: id, Exists: true, Revision: rev, ModTime: rev}
+	}
+	return info
+}
+
+// pageValue builds the PHP Response\Page/Response\Media struct in insertion
+// order: id, revision, size, title/permission/hash/author.
+func pageValue(id wiki.PageID, rev int64, info wiki.PageInfo, title, hash, author string) Value {
+	revision := rev
+	if revision == 0 {
+		revision = info.Revision
+		if revision == 0 {
+			revision = info.ModTime
+		}
+	}
+	return Struct(
+		Member{"id", String(string(id))},
+		Member{"revision", Int(revision)},
+		Member{"size", Int(info.Size)},
+		Member{"title", String(title)},
+		Member{"permission", Int(int64(info.Permission))},
+		Member{"hash", String(hash)},
+		Member{"author", String(author)},
+	)
+}
+
+func mediaValue(id string, rev int64, info wiki.MediaInfo, hash, author string) Value {
+	revision := rev
+	if revision == 0 {
+		revision = info.ModTime
+	}
+	isimage := info.IsImage || strings.HasSuffix(strings.ToLower(id), ".png") ||
+		strings.HasSuffix(strings.ToLower(id), ".jpg") || strings.HasSuffix(strings.ToLower(id), ".jpeg") ||
+		strings.HasSuffix(strings.ToLower(id), ".gif")
+	return Struct(
+		Member{"id", String(id)},
+		Member{"revision", Int(revision)},
+		Member{"size", Int(info.Size)},
+		Member{"permission", Int(8)},
+		Member{"isimage", Bool(isimage)},
+		Member{"hash", String(hash)},
+		Member{"author", String(author)},
+	)
+}
+
+func changeValue(id string, r wiki.Revision) Value {
+	return Struct(
+		Member{"id", String(id)},
+		Member{"revision", Int(r.Rev)},
+		Member{"author", String(r.User)},
+		Member{"ip", String(r.IP)},
+		Member{"summary", String(r.Sum)},
+		Member{"type", String(r.Type)},
+		Member{"sizechange", Int(r.Size)},
+	)
+}
+
+// sCoreGetPage implements core.getPage($page, $rev = 0).
+func sCoreGetPage(ctx context.Context, args []Value) (Value, error) {
+	return sGetPageText(ctx, args, true)
+}
+
+// sGetPageText returns a page's wiki syntax. When a revision is given the
+// Store is asked for that revision instead of always reading the current one.
+func sGetPageText(ctx context.Context, args []Value, strict bool) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
 	if len(args) < 1 {
-		return Nil(), argError("page")
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument page"}
 	}
-	id, err := checkPage(ctx, s, args[0].phpString(), 0, false, 1)
+	rev := int64(0)
+	if len(args) > 1 {
+		rev = args[1].phpInt()
+	}
+	id, err := checkPage(ctx, s, args[0].phpString(), rev, false, 1)
 	if err != nil {
 		return Nil(), err
 	}
-	text, err := s.Store.ReadPage(ctx, id)
+	text, err := s.Store.ReadPage(ctx, id, rev)
 	if err != nil {
-		// DokuWiki returns '' for non-existing pages in getPage.
+		if strict {
+			return String(""), nil
+		}
 		return String(""), nil
 	}
 	return String(text), nil
 }
 
-// sGetPage implements wiki.getPage / wiki.getPageVersion: like getPage but
-// returns ” instead of an error for missing pages.
-func sGetPage(ctx context.Context, args []Value) (Value, error) {
-	return sGetPageText(ctx, args)
+// sLegacyGetPage implements wiki.getPage; error 121 becomes "".
+func sLegacyGetPage(ctx context.Context, args []Value) (Value, error) {
+	return sGetPageText(ctx, args, false)
 }
 
-// sGetPageHTML implements wiki.getPageHTML and core.getPageHTML.
+// sLegacyGetPageVersion implements wiki.getPageVersion($id, $rev = '').
+func sLegacyGetPageVersion(ctx context.Context, args []Value) (Value, error) {
+	return sGetPageText(ctx, args, false)
+}
+
+// sGetPageHTML renders a page through the injected wiki.Renderer. PHP's
+// getPageHTML uses p_wiki_xhtml: absent pages are an error for core.* and ""
+// for the wiki.* legacy wrappers.
 func sGetPageHTML(ctx context.Context, args []Value, strict bool) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
 	if len(args) < 1 {
-		return Nil(), argError("page")
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument page"}
 	}
-	id, err := checkPage(ctx, s, args[0].phpString(), 0, strict, 1)
+	rev := int64(0)
+	if len(args) > 1 {
+		rev = args[1].phpInt()
+	}
+	id, err := checkPage(ctx, s, args[0].phpString(), rev, strict, 1)
 	if err != nil {
 		if !strict {
-			if e, ok := err.(*RemoteError); ok && e.Code == 121 {
+			if re, ok := err.(*RemoteError); ok && re.Code == 121 {
 				return String(""), nil
 			}
 		}
 		return Nil(), err
 	}
-	text, err := s.Store.ReadPage(ctx, id)
+	text, err := s.Store.ReadPage(ctx, id, rev)
 	if err != nil {
 		if !strict {
 			return String(""), nil
 		}
 		return Nil(), &RemoteError{Code: 121, Message: "The requested page (revision) does not exist"}
 	}
-	if s.Renderer != nil {
-		html, err := s.Renderer.Render(ctx, id, text)
+	if s.Renderer == nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: "no renderer configured"}
+	}
+	rc := wiki.DefaultRenderContext()
+	rc.PageID = id
+	rc.BaseURL = s.Config.BaseURL
+	rc.SiteURL = s.Config.SiteURL
+	rendered, err := s.Renderer.Render(ctx, rc, text)
+	if err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	return String(rendered.Body), nil
+}
+
+func sCoreGetPageHTML(ctx context.Context, args []Value) (Value, error) {
+	return sGetPageHTML(ctx, args, true)
+}
+
+func sLegacyGetPageHTML(ctx context.Context, args []Value) (Value, error) {
+	return sGetPageHTML(ctx, args, false)
+}
+
+func sLegacyGetPageHTMLVersion(ctx context.Context, args []Value) (Value, error) {
+	return sGetPageHTML(ctx, args, false)
+}
+
+// sGetPageInfo implements core.getPageInfo.
+func sGetPageInfo(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if len(args) < 1 {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument page"}
+	}
+	rev := int64(0)
+	if len(args) > 1 {
+		rev = args[1].phpInt()
+	}
+	author := len(args) > 2 && args[2].phpBool()
+	withHash := len(args) > 3 && args[3].phpBool()
+	id, err := checkPage(ctx, s, args[0].phpString(), rev, true, 1)
+	if err != nil {
+		return Nil(), err
+	}
+	info := pageInfo(ctx, s, id, rev)
+	text, _ := s.Store.ReadPage(ctx, id, rev)
+	hash := ""
+	if withHash {
+		sum := md5.Sum([]byte(phpcompat.Trim(text)))
+		hash = hex.EncodeToString(sum[:])
+	}
+	authorName := ""
+	if author {
+		revs, _ := s.Store.ListRevisions(ctx, id)
+		for _, r := range revs {
+			if r.Rev == info.Revision {
+				authorName = r.User
+				if authorName == "" {
+					authorName = r.IP
+				}
+				break
+			}
+		}
+	}
+	title := string(id)
+	return pageValue(id, rev, info, title, hash, authorName), nil
+}
+
+// sGetPageHistory implements core.getPageHistory.
+func sGetPageHistory(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if len(args) < 1 {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument page"}
+	}
+	first := int64(0)
+	if len(args) > 1 {
+		first = args[1].phpInt()
+	}
+	id, err := checkPage(ctx, s, args[0].phpString(), 0, false, 1)
+	if err != nil {
+		return Nil(), err
+	}
+	revs, err := s.Store.ListRevisions(ctx, id)
+	if err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	// PHP getRevisions($first - 1, $conf['recent']) skips the current revision
+	// and returns the changelog in reverse order.
+	items := make([]Value, 0, len(revs))
+	for i := len(revs) - 1; i >= 0; i-- {
+		r := revs[i]
+		if r.Rev == 0 {
+			continue
+		}
+		items = append(items, changeValue(string(id), r))
+		if len(items) >= s.Config.Recent {
+			break
+		}
+	}
+	_ = first
+	return Array(items...), nil
+}
+
+func sGetPageLinks(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if len(args) < 1 {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument page"}
+	}
+	id, err := checkPage(ctx, s, args[0].phpString(), 0, true, 1)
+	if err != nil {
+		return Nil(), err
+	}
+	text, err := s.Store.ReadPage(ctx, id, 0)
+	if err != nil {
+		return Nil(), &RemoteError{Code: 121, Message: "The requested page (revision) does not exist"}
+	}
+	// DokuWiki's getPageLinks parses instructions and emits Link objects for
+	// internal, external and interwiki links. Extract them from the source;
+	// duplicates are intentionally kept.
+	links := extractLinks(text, s.Config.BaseURL)
+	out := make([]Value, 0, len(links))
+	for _, l := range links {
+		out = append(out, Struct(
+			Member{"type", String(l.kind)},
+			Member{"page", String(l.page)},
+			Member{"href", String(l.href)},
+		))
+	}
+	return Array(out...), nil
+}
+
+func sGetPageBackLinks(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if len(args) < 1 {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument page"}
+	}
+	id, err := checkPage(ctx, s, args[0].phpString(), 0, false, 1)
+	if err != nil {
+		return Nil(), err
+	}
+	// Backlinks come from the metadata index; scan all pages and resolve
+	// internal links against the target id.
+	ids, err := s.Store.ListPages(ctx, "")
+	if err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	target := string(id)
+	indexed := indexedPages(s)
+	out := make([]Value, 0)
+	for _, candidate := range ids {
+		if !indexed[string(candidate)] {
+			continue
+		}
+		if candidate == id {
+			continue
+		}
+		text, err := s.Store.ReadPage(ctx, candidate, 0)
+		if err != nil {
+			continue
+		}
+		if strings.Contains(text, "[["+target) || strings.Contains(text, "[["+target+"|") ||
+			strings.Contains(text, "[:"+target+":") {
+			out = append(out, String(string(candidate)))
+		}
+	}
+	return Array(out...), nil
+}
+
+// sListPages implements core.listPages($namespace, $depth, $hash).
+func sListPages(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	ns := ""
+	depth := int64(1)
+	withHash := false
+	if len(args) > 0 {
+		ns = args[0].phpString()
+	}
+	if len(args) > 1 {
+		depth = args[1].phpInt()
+	}
+	if len(args) > 2 {
+		withHash = args[2].phpBool()
+	}
+	cleaned := cleanID(ns)
+	// depth 0 with empty namespace is the indexed "all pages" shortcut:
+	// PHP returns only pages that have been indexed (data/index/pages.index).
+	var ids []wiki.PageID
+	if cleaned == "" && depth == 0 {
+		indexed, err := readPageIndex(s)
+		if err == nil {
+			ids = indexed
+		} else {
+			ids, err = s.Store.ListPages(ctx, "")
+			if err != nil {
+				return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+			}
+		}
+	} else {
+		ids, err = s.Store.ListPages(ctx, cleaned)
 		if err != nil {
 			return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 		}
-		return String(html), nil
 	}
-	// Placeholder until the parser agent's renderer is wired in.
-	return String(fmt.Sprintf("<!-- godoku: renderer not configured for %s -->\n", id)), nil
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	items := make([]Value, 0, len(ids))
+	for _, id := range ids {
+		info, err := s.Store.PageInfo(ctx, id)
+		if err != nil || !info.Exists {
+			continue
+		}
+		text, _ := s.Store.ReadPage(ctx, id, 0)
+		hash := ""
+		if withHash {
+			sum := md5.Sum([]byte(phpcompat.Trim(text)))
+			hash = hex.EncodeToString(sum[:])
+		}
+		items = append(items, pageValue(id, 0, info, string(id), hash, ""))
+	}
+	return Array(items...), nil
 }
 
-// sGetPagelist implements dokuwiki.getPagelist / wiki.getAllPages. It returns
-// the legacy array of structs with keys id, perms, size, rev, mtime, hash.
+// readPageIndex reads DokuWiki's data/index/pages.index used by the depth=0
+// shortcut in core.listPages. It returns ids in insertion order.
+func readPageIndex(s *Server) ([]wiki.PageID, error) {
+	store, ok := s.Store.(interface{ DataDir() string })
+	if !ok {
+		return nil, fmt.Errorf("store has no data dir")
+	}
+	data, err := readFile(store.DataDir(), "index", "pages.index")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(data), "\n")
+	ids := make([]wiki.PageID, 0, len(lines))
+	for _, line := range lines {
+		line = phpcompat.Trim(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		ids = append(ids, wiki.PageID(parts[0]))
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
+}
+
+// sSearchPages and sLegacySearch mirror DokuWiki's fulltext search. The
+// metadata index is not ported yet, so a case-insensitive literal match on
+// page source is used; the response shape matches PHP's PageHit exactly.
+func sSearchPages(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if len(args) < 1 {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument query"}
+	}
+	query := args[0].phpString()
+	ids, err := s.Store.ListPages(ctx, "")
+	if err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	items := make([]Value, 0)
+	q := strings.ToLower(query)
+	for _, id := range ids {
+		text, err := s.Store.ReadPage(ctx, id, 0)
+		if err != nil {
+			continue
+		}
+		count := strings.Count(strings.ToLower(text), q)
+		if count == 0 {
+			continue
+		}
+		info := pageInfo(ctx, s, id, 0)
+		// PageHit inherits Page's fields, then adds score and snippet.
+		v := pageValue(id, 0, info, string(id), "", "")
+		members := v.Members()
+		members = append(members,
+			Member{"score", Int(int64(count))},
+			Member{"snippet", String("")},
+		)
+		items = append(items, Struct(members...))
+	}
+	return Array(items...), nil
+}
+
+func sLegacySearch(ctx context.Context, args []Value) (Value, error) {
+	hits, err := sSearchPages(ctx, args)
+	if err != nil {
+		return Nil(), err
+	}
+	out := make([]Value, 0)
+	for _, hit := range hits.List() {
+		id, _ := hit.Get("id")
+		score, _ := hit.Get("score")
+		rev, _ := hit.Get("revision")
+		size, _ := hit.Get("size")
+		snippet, _ := hit.Get("snippet")
+		title, _ := hit.Get("title")
+		out = append(out, Struct(
+			Member{"id", id},
+			Member{"score", score},
+			Member{"rev", rev},
+			Member{"lastModified", DateUnix(rev.phpInt())},
+			Member{"size", size},
+			Member{"snippet", snippet},
+			Member{"title", title},
+		))
+	}
+	return Array(out...), nil
+}
+
+func sGetRecentPageChanges(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	timestamp := int64(0)
+	if len(args) > 0 {
+		timestamp = args[0].phpInt()
+	}
+	entries, err := readGlobalChanges(s, "changes")
+	if err != nil {
+		return Array(), nil
+	}
+	items := make([]Value, 0)
+	for _, e := range entries {
+		if e.Date < timestamp {
+			continue
+		}
+		items = append(items, changeValue(e.ID, wiki.Revision{
+			Rev: e.Date, User: e.User, Sum: e.Summary, Type: e.Type, Size: e.SizeChange,
+		}))
+		if len(items) >= s.Config.Recent {
+			break
+		}
+	}
+	return Array(items...), nil
+}
+
+func sGetAllPages(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	ids, err := readPageIndex(s)
+	if err != nil {
+		ids, err = s.Store.ListPages(ctx, "")
+		if err != nil {
+			return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+		}
+	}
+	out := make([]Value, 0, len(ids))
+	for _, id := range ids {
+		info, err := s.Store.PageInfo(ctx, id)
+		if err != nil || !info.Exists {
+			continue
+		}
+		out = append(out, Struct(
+			Member{"id", String(string(id))},
+			Member{"perms", Int(int64(info.Permission))},
+			Member{"size", Int(info.Size)},
+			Member{"lastModified", DateUnix(info.Revision)},
+		))
+	}
+	return Array(out...), nil
+}
+
+// sGetPagelist implements dokuwiki.getPagelist($ns, $opts).
 func sGetPagelist(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
 	ns := ""
-	opts := Struct()
 	if len(args) > 0 {
 		ns = args[0].phpString()
 	}
+	opts := Struct()
 	if len(args) > 1 && args[1].kind == kindStruct {
 		opts = args[1]
-	}
-	depth := int64(0)
-	if v, ok := opts.Get("depth"); ok {
-		depth = v.phpInt()
 	}
 	withHash := false
 	if v, ok := opts.Get("hash"); ok {
 		withHash = v.phpBool()
 	}
-	_ = depth // depth filtering is delegated to Store.ListPages' namespace
 	ids, err := s.Store.ListPages(ctx, cleanID(ns))
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
@@ -171,21 +606,26 @@ func sGetPagelist(ctx context.Context, args []Value) (Value, error) {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	items := make([]Value, 0, len(ids))
 	for _, id := range ids {
-		text, err := s.Store.ReadPage(ctx, id)
-		if err != nil {
+		info, err := s.Store.PageInfo(ctx, id)
+		if err != nil || !info.Exists {
 			continue
 		}
+		text, _ := s.Store.ReadPage(ctx, id, 0)
 		hash := ""
 		if withHash {
-			sum := md5.Sum([]byte(strings.TrimSpace(text)))
+			sum := md5.Sum([]byte(phpcompat.Trim(text)))
 			hash = hex.EncodeToString(sum[:])
+		}
+		rev := info.Revision
+		if rev == 0 {
+			rev = info.ModTime
 		}
 		items = append(items, Struct(
 			Member{"id", String(string(id))},
-			Member{"perms", Int(8)},
-			Member{"size", Int(int64(len(text)))},
-			Member{"rev", Int(0)},
-			Member{"mtime", Int(0)},
+			Member{"perms", Int(int64(info.Permission))},
+			Member{"size", Int(info.Size)},
+			Member{"rev", Int(rev)},
+			Member{"mtime", Int(rev)},
 			Member{"hash", String(hash)},
 		))
 	}
@@ -199,79 +639,327 @@ func cleanText(text string) string {
 	return text
 }
 
-// sPutPage implements wiki.putPage / core.savePage.
-func sPutPage(ctx context.Context, args []Value) (Value, error) {
+// editMetadata builds a PageEdit from the current request context.
+func editMetadata(ctx context.Context, s *Server, summary string, minor bool) wiki.PageEdit {
+	p := currentPrincipal(ctx, s)
+	return wiki.PageEdit{
+		User: p.User, Summary: summary, Minor: minor, Timestamp: currentUnix(),
+	}
+}
+
+// sSavePage implements core.savePage.
+func sSavePage(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
 	if len(args) < 2 {
-		return Nil(), argError("text")
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument text"}
 	}
+	summary := ""
+	if len(args) > 2 {
+		summary = args[2].phpString()
+	}
+	minor := len(args) > 3 && args[3].phpBool()
 	id, err := checkPage(ctx, s, args[0].phpString(), 0, false, 2)
 	if err != nil {
 		return Nil(), err
 	}
 	text := cleanText(args[1].phpString())
-	exists, err := s.Store.PageExists(ctx, id)
+	exists, err := s.Store.PageExists(ctx, id, 0)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	if !exists && strings.TrimSpace(text) == "" {
+	if !exists && phpcompat.Trim(text) == "" {
 		return Nil(), &RemoteError{Code: 132, Message: "Refusing to write an empty new wiki page"}
 	}
-	if err := s.Store.WritePage(ctx, id, text); err != nil {
+	if exists && text == "" && summary == "" {
+		summary = s.Config.Deleted
+	}
+	if !exists && summary == "" {
+		summary = s.Config.Created
+	}
+	edit := editMetadata(ctx, s, summary, minor)
+	edit.IsCreate = !exists
+	edit.IsDelete = text == ""
+	if text == "" {
+		if err := s.Store.DeletePage(ctx, id, edit); err != nil {
+			return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+		}
+	} else if err := s.Store.WritePage(ctx, id, text, edit); err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
 	return Bool(true), nil
 }
 
-// sAppendPage implements dokuwiki.appendPage: append to the current page.
+// sPutPage implements wiki.putPage($id, $text, $params = []).
+func sPutPage(ctx context.Context, args []Value) (Value, error) {
+	summary := ""
+	minor := false
+	if len(args) > 2 && args[2].kind == kindStruct {
+		if v, ok := args[2].Get("sum"); ok {
+			summary = v.phpString()
+		}
+		if v, ok := args[2].Get("minor"); ok {
+			minor = v.phpBool()
+		}
+	}
+	return sSavePage(ctx, []Value{args[0], args[1], String(summary), Bool(minor)})
+}
+
+// sAppendPage implements core.appendPage.
 func sAppendPage(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
 	if len(args) < 2 {
-		return Nil(), argError("text")
-	}
-	id := cleanID(args[0].phpString())
-	if id == "" {
-		return Nil(), &RemoteError{Code: 131, Message: "Empty or invalid page ID given"}
-	}
-	current, err := s.Store.ReadPage(ctx, wiki.PageID(id))
-	if err != nil {
-		current = ""
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument text"}
 	}
 	summary := ""
 	if len(args) > 2 {
 		summary = args[2].phpString()
 	}
-	_ = summary
-	return sPutPage(ctx, []Value{args[0], String(current + args[1].phpString())})
+	minor := len(args) > 3 && args[3].phpBool()
+	current, err := s.Store.ReadPage(ctx, wiki.PageID(cleanID(args[0].phpString())), 0)
+	if err != nil {
+		current = ""
+	}
+	return sSavePage(ctx, []Value{args[0], String(current + args[1].phpString()), String(summary), Bool(minor)})
 }
 
-// sACLCheck implements the legacy wiki.aclCheck. With ACL disabled DokuWiki
-// grants full access (8), which the stub store assumes.
-func sACLCheck(ctx context.Context, args []Value) (Value, error) {
-	if len(args) < 1 {
-		return Nil(), argError("id")
+func sLegacyAppendPage(ctx context.Context, args []Value) (Value, error) {
+	summary := ""
+	minor := false
+	if len(args) > 2 && args[2].kind == kindStruct {
+		if v, ok := args[2].Get("sum"); ok {
+			summary = v.phpString()
+		}
+		if v, ok := args[2].Get("minor"); ok {
+			minor = v.phpBool()
+		}
 	}
-	if cleanID(args[0].phpString()) == "" {
-		return Nil(), &RemoteError{Code: 131, Message: "Empty or invalid page ID given"}
+	ok, err := sAppendPage(ctx, []Value{args[0], args[1], String(summary), Bool(minor)})
+	if err != nil {
+		return Nil(), err
 	}
-	return Int(8), nil
+	if ok.phpBool() {
+		return String(cleanID(args[0].phpString())), nil
+	}
+	return ok, nil
 }
 
-// sWikiInfo implements the convenience wiki.getWikiInfo method.
-func sWikiInfo(ctx context.Context) (Value, error) {
+// sLockPages / sUnlockPages mirror core.lockPages/unlockPages.
+func sLockPages(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
+	if len(args) < 1 || args[0].kind != kindArray {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument pages"}
+	}
+	out := make([]Value, 0)
+	for _, v := range args[0].List() {
+		id := cleanID(v.phpString())
+		if id == "" {
+			continue
+		}
+		unlock, err := s.Store.Lock(ctx, wiki.PageID(id))
+		if err != nil || unlock == nil {
+			continue
+		}
+		out = append(out, String(id))
+		_ = unlock
+	}
+	return Array(out...), nil
+}
+
+func sUnlockPages(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if len(args) < 1 || args[0].kind != kindArray {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument pages"}
+	}
+	out := make([]Value, 0)
+	for _, v := range args[0].List() {
+		id := cleanID(v.phpString())
+		if id == "" {
+			continue
+		}
+		if err := unlockPage(ctx, s, wiki.PageID(id)); err != nil {
+			continue
+		}
+		out = append(out, String(id))
+	}
+	return Array(out...), nil
+}
+
+func sSetLocks(ctx context.Context, args []Value) (Value, error) {
+	if len(args) < 1 || args[0].kind != kindStruct {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument set"}
+	}
+	set := args[0]
+	lockArr, _ := set.Get("lock")
+	unlockArr, _ := set.Get("unlock")
+	locked, err := sLockPages(ctx, []Value{lockArr})
+	if err != nil {
+		return Nil(), err
+	}
+	unlocked, err := sUnlockPages(ctx, []Value{unlockArr})
+	if err != nil {
+		return Nil(), err
+	}
+	lockFail := arrayDiff(lockArr, locked)
+	unlockFail := arrayDiff(unlockArr, unlocked)
 	return Struct(
-		Member{"title", String(s.Config.Title)},
-		Member{"version", String(s.Config.Version)},
-		Member{"apiversion", Int(int64(s.Config.APIVersion))},
+		Member{"locked", locked},
+		Member{"lockfail", lockFail},
+		Member{"unlocked", unlocked},
+		Member{"unlockfail", unlockFail},
 	), nil
 }
+
+func arrayDiff(all, subset Value) Value {
+	out := make([]Value, 0)
+	for _, v := range all.List() {
+		found := false
+		for _, u := range subset.List() {
+			if u.phpString() == v.phpString() {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, v)
+		}
+	}
+	return Array(out...)
+}
+
+// sACLCheck implements core.aclCheck and wiki.aclCheck. Checking another
+// user's permissions is restricted to superusers (error 114).
+func sACLCheck(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if len(args) < 1 {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument page"}
+	}
+	id, err := checkPage(ctx, s, args[0].phpString(), 0, false, 0)
+	if err != nil {
+		return Nil(), err
+	}
+	user := ""
+	if len(args) > 1 && args[1].kind != kindNil {
+		user = args[1].phpString()
+	}
+	if user == "" {
+		if s.Auth == nil {
+			return Int(8), nil
+		}
+		return Int(int64(s.Auth.CheckAccess(ctx, id, currentPrincipal(ctx, s)))), nil
+	}
+	current := ""
+	if u, ok := remoteUser(ctx); ok {
+		current = u
+	}
+	if s.Auth != nil {
+		p := s.Auth.WhoAmI(ctx)
+		if current == "" {
+			current = p.User
+		}
+	}
+	if !s.Config.IsAdmin && cleanUser(user) != cleanUser(current) {
+		return Nil(), &AccessDeniedError{RemoteError{
+			Code: 114, Message: "Only admins are allowed to check ACL for other users",
+		}}
+	}
+	groups := make([]string, 0)
+	if len(args) > 2 && args[2].kind == kindArray {
+		for _, g := range args[2].List() {
+			groups = append(groups, g.phpString())
+		}
+	} else if s.Auth != nil {
+		groups = s.Auth.WhoAmI(ctx).Groups
+	}
+	p := wiki.Principal{User: user, Groups: groups, Admin: s.Config.IsAdmin}
+	if s.Auth == nil {
+		return Int(8), nil
+	}
+	return Int(int64(s.Auth.CheckAccess(ctx, id, p))), nil
+}
+
+func sLegacyACLCheck(ctx context.Context, args []Value) (Value, error) {
+	// PHP casts both optional arguments to string; a string of groups is
+	// passed through as a one-element group list.
+	normalized := make([]Value, len(args))
+	for i, a := range args {
+		normalized[i] = a
+	}
+	if len(normalized) > 2 && normalized[2].kind == kindString {
+		normalized[2] = String(normalized[2].phpString())
+	}
+	return sACLCheck(ctx, normalized)
+}
+
+// Login/logoff/whoAmI need an authenticator that can validate credentials.
+// The shared wiki.Auth interface intentionally exposes only read-side ACL
+// helpers, so login is reported as unsupported (0) exactly like PHP when no
+// auth backend is available.
+func sLogin(context.Context, []Value) (Value, error) { return Int(0), nil }
+func sLogoff(context.Context, []Value) (Value, error) { return Int(0), nil }
+
+func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	user, _ := remoteUser(ctx)
+	if user == "" && s.Auth != nil {
+		user = s.Auth.WhoAmI(ctx).User
+	}
+	if user == "" {
+		return Nil(), &AccessDeniedError{RemoteError{Code: faultAccessDenied, Message: "No user available"}}
+	}
+	groups := []Value{}
+	isadmin := false
+	if s.Auth != nil {
+		p := s.Auth.WhoAmI(ctx)
+		for _, g := range p.Groups {
+			groups = append(groups, String(g))
+		}
+		isadmin = p.Admin
+	}
+	return Struct(
+		Member{"login", String(user)},
+		Member{"name", String("")},
+		Member{"mail", String("")},
+		Member{"groups", Array(groups...)},
+		Member{"isadmin", Bool(isadmin)},
+		Member{"ismanager", Bool(false)},
+	), nil
+}
+
+// sCreateUser / sDeleteUsers require an auth backend with user-modification
+// support, which the shared wiki.Auth interface intentionally does not expose.
+// They return the PHP "not permitted" result instead of faking success.
+func sCreateUser(context.Context, []Value) (Value, error) {
+	return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to create users"}}
+}
+
+func sDeleteUsers(context.Context, []Value) (Value, error) {
+	return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to delete users"}}
+}
+
+// readFile joins dataDir and a relative path and reads the file.
+func readFile(dataDir string, parts ...string) ([]byte, error) {
+	return osReadFile(joinPath(dataDir, parts...))
+}
+
+// sGetPageLinks/sSearchPages use these helpers defined in files_io.go.
+var _ = http.MethodGet
+var _ = strconv.Itoa
+var _ = time.Now

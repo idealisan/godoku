@@ -8,8 +8,8 @@
   <member><name>id</name><value><string>wiki:syntax</string></value></member>
   <member><name>perms</name><value><int>8</int></value></member>
   <member><name>size</name><value><int>44</int></value></member>
-  <member><name>rev</name><value><int>0</int></value></member>
-  <member><name>mtime</name><value><int>0</int></value></member>
+  <member><name>rev</name><value><int>1796396797</int></value></member>
+  <member><name>mtime</name><value><int>1796396797</int></value></member>
   <member><name>hash</name><value><string>cabe335f6237304726fa81e5739b111d</string></value></member>
 </struct></value>
 </data></array>

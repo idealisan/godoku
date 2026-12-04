@@ -23,7 +23,7 @@ type WebStore struct {
 // ReadPage implements web.PageStore.
 func (s *WebStore) ReadPage(pageID string) (text string, modTime time.Time, found bool, err error) {
 	ctx := context.Background()
-	text, err = s.Store.ReadPage(ctx, wiki.PageID(pageID))
+	text, err = s.Store.ReadPage(ctx, wiki.PageID(pageID), 0)
 	if err != nil {
 		if storage.IsNotFound(err) {
 			return "", time.Time{}, false, nil
@@ -43,5 +43,5 @@ func (s *WebStore) ReadPage(pageID string) (text string, modTime time.Time, foun
 
 // PageExists implements web.PageStore.
 func (s *WebStore) PageExists(pageID string) (bool, error) {
-	return s.Store.PageExists(context.Background(), wiki.PageID(pageID))
+	return s.Store.PageExists(context.Background(), wiki.PageID(pageID), 0)
 }

@@ -28,19 +28,19 @@ func TestStoreRoundTrip(t *testing.T) {
 		"wiki:dokuwiki": "=== DokuWiki ===\nlink\n",
 	}
 	for id, text := range pages {
-		if err := s.WritePage(ctx, wiki.PageID(id), text); err != nil {
+		if err := s.WritePage(ctx, wiki.PageID(id), text, wiki.PageEdit{}); err != nil {
 			t.Fatalf("WritePage(%q): %v", id, err)
 		}
 	}
 	for id, want := range pages {
-		got, err := s.ReadPage(ctx, wiki.PageID(id))
+		got, err := s.ReadPage(ctx, wiki.PageID(id), 0)
 		if err != nil {
 			t.Fatalf("ReadPage(%q): %v", id, err)
 		}
 		if got != want {
 			t.Errorf("ReadPage(%q) = %q, want %q", id, got, want)
 		}
-		exists, err := s.PageExists(ctx, wiki.PageID(id))
+		exists, err := s.PageExists(ctx, wiki.PageID(id), 0)
 		if err != nil || !exists {
 			t.Errorf("PageExists(%q) = %v, %v", id, exists, err)
 		}
@@ -68,7 +68,7 @@ func TestStoreRoundTrip(t *testing.T) {
 func TestStoreMissingPage(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := NewStore(dir)
-	_, err := s.ReadPage(context.Background(), wiki.PageID("does:not:exist"))
+	_, err := s.ReadPage(context.Background(), wiki.PageID("does:not:exist"), 0)
 	if !IsNotFound(err) {
 		t.Fatalf("expected IsNotFound, got %v", err)
 	}
@@ -86,7 +86,7 @@ func TestGoldenReadReferencePage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := s.ReadPage(context.Background(), wiki.PageID("wiki:syntax"))
+	got, err := s.ReadPage(context.Background(), wiki.PageID("wiki:syntax"), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestListPages(t *testing.T) {
 	ctx := context.Background()
 	ids := []string{"wiki:syntax", "wiki:dokuwiki", "start", "ns:sub:page", "ns:other"}
 	for _, id := range ids {
-		if err := s.WritePage(ctx, wiki.PageID(id), "x"); err != nil {
+		if err := s.WritePage(ctx, wiki.PageID(id), "x", wiki.PageEdit{}); err != nil {
 			t.Fatal(err)
 		}
 	}

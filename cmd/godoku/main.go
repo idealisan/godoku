@@ -69,7 +69,6 @@ func main() {
 	apiConfig.Version = *version
 	apiConfig.Remote = true
 	apiConfig.RemoteUser = *remoteUser
-	apiConfig.RemoteUserGroup = os.Getenv("REMOTE_USER")
 	apiServer := &api.Server{Config: apiConfig, Store: store, Renderer: renderer}
 
 	// The API server handles /lib/exe/{xmlrpc,jsonrpc}.php; everything else

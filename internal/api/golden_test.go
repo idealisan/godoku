@@ -28,7 +28,7 @@ func testServer(t *testing.T) *Server {
 	cfg.RemoteUser = ""
 	store := newMemStore()
 	_ = store.WritePage(context.Background(), wiki.PageID("wiki:syntax"),
-		"==== Heading ====\nText with <tag> & \"quotes\"")
+		"==== Heading ====\nText with <tag> & \"quotes\"", wiki.PageEdit{Timestamp: 1796396797})
 	return &Server{Config: cfg, Store: store}
 }
 
@@ -136,7 +136,7 @@ func TestXMLRPCEscapingGolden(t *testing.T) {
 		String("escape:test"), String(payload))).Body.String()
 	if !strings.Contains(got, "<string>&lt;string&gt;") {
 		// The result of putPage is a boolean, so inspect the stored page instead.
-		text, _ := s.Store.ReadPage(t.Context(), "escape:test")
+		text, _ := s.Store.ReadPage(t.Context(), "escape:test", 0)
 		if text != payload {
 			t.Errorf("stored text = %q, want %q", text, payload)
 		}
@@ -188,6 +188,6 @@ func fixtureBody(t *testing.T, name string) string {
 
 type staticRenderer string
 
-func (r staticRenderer) Render(_ context.Context, _ wiki.PageID, _ string) (string, error) {
-	return string(r), nil
+func (r staticRenderer) Render(_ context.Context, _ wiki.RenderContext, _ string) (wiki.RenderedPage, error) {
+	return wiki.RenderedPage{Body: string(r)}, nil
 }

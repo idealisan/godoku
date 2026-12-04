@@ -1,17 +1,20 @@
 package api
 
 import (
-	"bytes"
-	"encoding/json"
+
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/idealisan/godoku/internal/phpcompat"
 )
 
 // ServeHTTP routes a request to the appropriate RPC endpoint.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := withServer(r.Context(), s)
+	user, present := userFromRequest(r)
+	ctx = withRequest(ctx, user, present)
 	switch {
 	case r.URL.Path == "/lib/exe/xmlrpc.php":
 		s.serveXMLRPC(w, r.WithContext(ctx))
@@ -22,15 +25,46 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// userFromRequest mirrors $INPUT->server->str('REMOTE_USER') and the presence
+// check used by JsonRpcServer::call(). PHP treats an empty string as present
+// when the header exists, so we track presence separately from the value.
+func userFromRequest(r *http.Request) (string, bool) {
+	v, ok := r.Header[http.CanonicalHeaderKey("REMOTE_USER")]
+	if !ok {
+		return "", false
+	}
+	if len(v) == 0 {
+		return "", true
+	}
+	return v[0], true
+}
+
+// writeRPCResponse emits PHP's standard HTTP headers (Connection, Date and
+// Content-Length) and the body. PHP's IXR::output() sets these explicitly.
+func writeRPCResponse(w http.ResponseWriter, r *http.Request, status int, contentType string, body []byte) {
+	if status != 0 {
+		w.WriteHeader(status)
+	}
+	w.Header().Set("Connection", "close")
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Date", currentHTTPTime())
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	_, _ = w.Write(body)
+}
+
+func currentHTTPTime() string {
+	return timeNow().UTC().Format(http.TimeFormat)
+}
+
 // serveXMLRPC implements /lib/exe/xmlrpc.php. The PHP endpoint always returns
 // HTTP 200 with an XML body (including fault responses).
 func (s *Server) serveXMLRPC(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/xml")
 	if s.Config.RemoteCORS != "" {
 		w.Header().Set("Access-Control-Allow-Origin", s.Config.RemoteCORS)
 	}
 	if !s.Config.Remote {
-		io.WriteString(w, xmlFaultResponse(faultNotEnabled, "XML-RPC server not enabled"))
+		body := []byte(xmlFaultResponse(faultNotEnabled, "XML-RPC server not enabled"))
+		writeRPCResponse(w, r, http.StatusOK, "text/xml", body)
 		return
 	}
 	ct := r.Header.Get("Content-Type")
@@ -39,67 +73,66 @@ func (s *Server) serveXMLRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	ct = strings.ToLower(strings.TrimSpace(ct))
 	if ct != "text/xml" && ct != "application/xml" {
-		io.WriteString(w, xmlFaultResponse(faultBadRequest, "XML-RPC server only accepts XML requests"))
+		body := []byte(xmlFaultResponse(faultBadRequest, "XML-RPC server only accepts XML requests"))
+		writeRPCResponse(w, r, http.StatusOK, "text/xml", body)
 		return
 	}
 	call, err := parseXMLCall(r.Body)
 	if err != nil {
 		if xe, ok := err.(*XMLRPCError); ok {
-			io.WriteString(w, xmlFaultResponse(xe.Code, xe.Message))
-		} else {
-			io.WriteString(w, xmlFaultResponse(faultParseError, "parse error. not well formed"))
+			body := []byte(xmlFaultResponse(xe.Code, xe.Message))
+			writeRPCResponse(w, r, http.StatusOK, "text/xml", body)
+			return
 		}
+		body := []byte(xmlFaultResponse(faultParseError, "parse error. not well formed"))
+		writeRPCResponse(w, r, http.StatusOK, "text/xml", body)
 		return
 	}
 	result, err := s.call(r.Context(), call.Method, call.Params)
 	if err != nil {
-		s.writeXMLRPCError(w, r, call.Method, err)
+		status, code, message := s.xmlError(r, call.Method, err)
+		body := []byte(xmlFaultResponse(code, message))
+		writeRPCResponse(w, r, status, "text/xml", body)
 		return
 	}
-	io.WriteString(w, xmlSuccessResponse(result))
+	body := []byte(xmlSuccessResponse(result))
+	writeRPCResponse(w, r, http.StatusOK, "text/xml", body)
 }
 
-// writeXMLRPCError mirrors XmlRpcServer::call(): AccessDeniedException gets a
-// special message that includes the method name; RemoteException keeps its
-// own message and code.
+// writeXMLRPCError is kept for callers that need the error tuple without a
+// ResponseWriter; the HTTP handler uses xmlError directly.
 func (s *Server) writeXMLRPCError(w http.ResponseWriter, r *http.Request, method string, err error) {
+	status, code, message := s.xmlError(r, method, err)
+	body := []byte(xmlFaultResponse(code, message))
+	writeRPCResponse(w, r, status, "text/xml", body)
+}
+
+func (s *Server) xmlError(r *http.Request, method string, err error) (int, int, string) {
 	if ae, ok := err.(*AccessDeniedError); ok {
-		if r.Header.Get("REMOTE_USER") == "" {
-			w.WriteHeader(http.StatusUnauthorized)
-			io.WriteString(w, xmlFaultResponse(faultInternal,
-				"server error. not authorized to call method "+method+"\n"+ae.Message))
-			return
+		_, present := userFromRequest(r)
+		if !present {
+			return http.StatusUnauthorized, faultInternal,
+				"server error. not authorized to call method " + method + "\n" + ae.Message
 		}
-		w.WriteHeader(http.StatusForbidden)
-		io.WriteString(w, xmlFaultResponse(faultAccessDenied,
-			"server error. forbidden to call method "+method+"\n"+ae.Message))
-		return
+		return http.StatusForbidden, faultAccessDenied,
+			"server error. forbidden to call method " + method + "\n" + ae.Message
 	}
-	code := faultInternal
-	message := err.Error()
 	if re, ok := err.(*RemoteError); ok {
-		code = re.Code
-		message = re.Message
+		return http.StatusOK, re.Code, re.Message
 	}
-	io.WriteString(w, xmlFaultResponse(code, message))
+	return http.StatusOK, faultInternal, err.Error()
 }
 
 // serveJSONRPC implements /lib/exe/jsonrpc.php.
 func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
 	if s.Config.RemoteCORS != "" {
 		w.Header().Set("Access-Control-Allow-Origin", s.Config.RemoteCORS)
 	}
+	// PHP's JsonRpcServer::serve() throws before anything is written; the
+	// entry script catches it and emits only the error object.
 	fail := func(status int, code int, message string) {
-		w.WriteHeader(status)
-		var obj bytes.Buffer
-		obj.WriteString(`{"error":{"code":`)
-		obj.WriteString(intString(int64(code)))
-		obj.WriteString(`,"message":`)
-		m, _ := json.Marshal(message)
-		obj.Write(m)
-		obj.WriteString(`}}`)
-		w.Write(obj.Bytes())
+		body := jsonErrorBytes(code, message)
+		writeRPCResponse(w, r, status, "application/json", body)
 	}
 	if !s.Config.Remote {
 		fail(http.StatusNotFound, faultNotEnabled, "JSON-RPC server not enabled")
@@ -125,7 +158,7 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	var data Value
 	if len(body) > 0 {
-		if err := json.Unmarshal(body, &data); err != nil {
+		if err := jsonUnmarshal(body, &data); err != nil {
 			fail(http.StatusBadRequest, faultParseError, "JSON-RPC server only accepts valid JSON")
 			return
 		}
@@ -133,7 +166,7 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 		data = Struct()
 	}
 
-	methodValue, hasMethod := data.Get("method")
+	methodName, hasMethod := data.Get("method")
 	method := ""
 	var params []Value
 	version := 0.0
@@ -143,24 +176,25 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	jsonrpc := ""
 	hasVersion := false
 	versionStr := ""
-	if hasMethod {
-		method = methodValue.phpString()
+	// PHP uses isset(): null values are treated as absent.
+	if hasMethod && methodValueIsSet(methodName) {
+		method = methodName.phpString()
 		version = 1
-		if v, ok := data.Get("id"); ok {
+		if v, ok := data.Get("id"); ok && v.kind != kindNil {
 			id = v
 			hasID = true
 		}
-		if v, ok := data.Get("jsonrpc"); ok {
+		if v, ok := data.Get("jsonrpc"); ok && v.kind != kindNil {
 			jsonrpc = v.phpString()
 			hasJSONRPC = true
 			version = parseFloat(jsonrpc)
 		}
-		if v, ok := data.Get("version"); ok {
+		if v, ok := data.Get("version"); ok && v.kind != kindNil {
 			versionStr = v.phpString()
 			hasVersion = true
 			version = parseFloat(versionStr)
 		}
-		if v, ok := data.Get("params"); ok {
+		if v, ok := data.Get("params"); ok && v.kind != kindNil {
 			switch v.kind {
 			case kindArray:
 				params = v.list
@@ -173,33 +207,68 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	} else {
 		method = strings.TrimPrefix(r.URL.Path, "/lib/exe/jsonrpc.php")
 		method = strings.Trim(method, "/")
-		if v, ok := data.Get("params"); ok {
-			params = v.list
+		if v, ok := data.Get("params"); ok && v.kind != kindNil {
+			switch v.kind {
+			case kindArray:
+				params = v.list
+			default:
+				params = []Value{v}
+			}
 		} else {
-			params = data.objToValues()
+			params = []Value{data}
 		}
 	}
 
-	result, callErr := s.call(r.Context(), method, params)
+	var namedErr error
+	if len(params) == 1 && params[0].kind == kindStruct {
+		if m, ok := methods[method]; ok && len(m.params) > 0 {
+			positional, err := namedArgsToPositional(m.params, params[0])
+			if err != nil {
+				namedErr = err
+			} else {
+				params = positional
+			}
+		}
+	}
+
+	var result Value
+	var callErr error
+	if namedErr != nil {
+		callErr = namedErr
+	} else {
+		result, callErr = s.call(r.Context(), method, params)
+	}
 	if callErr != nil {
 		status := http.StatusBadRequest
 		if ae, ok := callErr.(*AccessDeniedError); ok {
-			if r.Header.Get("REMOTE_USER") == "" {
+			_, present := userFromRequest(r)
+			if !present {
 				status = http.StatusUnauthorized
-				callErr = &RemoteError{Code: faultInternal, Message: "server error. not authorized to call method " + method + "\n" + ae.Message}
+				callErr = &RemoteError{Code: faultInternal,
+					Message: "server error. not authorized to call method " + method + "\n" + ae.Message}
 			} else {
 				status = http.StatusForbidden
-				callErr = &RemoteError{Code: faultAccessDenied, Message: "server error. forbidden to call method " + method + "\n" + ae.Message}
+				callErr = &RemoteError{Code: faultAccessDenied,
+					Message: "server error. forbidden to call method " + method + "\n" + ae.Message}
 			}
 		}
-		w.WriteHeader(status)
-		// PHP's JsonRpcServer::serve() rethrows the exception; the entry
-		// script catches it and calls returnError(), which emits only the
-		// "error" member (no id/jsonrpc/version).
-		w.Write(jsonResponseBytes(0, Nil(), false, false, "", false, "", Nil(), callErr))
+		fail(status, errorCode(callErr), callErr.Error())
 		return
 	}
-	w.Write(jsonResponseBytes(version, id, hasID, hasJSONRPC, jsonrpc, hasVersion, versionStr, result, nil))
+	body = jsonResponseBytes(version, id, hasID, hasJSONRPC, jsonrpc, hasVersion, versionStr, result, nil)
+	writeRPCResponse(w, r, http.StatusOK, "application/json", body)
+}
+
+func methodValueIsSet(v Value) bool { return v.kind != kindNil }
+
+func errorCode(err error) int {
+	if ae, ok := err.(*AccessDeniedError); ok {
+		return ae.Code
+	}
+	if re, ok := err.(*RemoteError); ok {
+		return re.Code
+	}
+	return faultInternal
 }
 
 func parseFloat(s string) float64 {
@@ -210,15 +279,8 @@ func parseFloat(s string) float64 {
 	return f
 }
 
-// objToValues converts a struct's values to a positional list for simplified
-// (version 0) requests with named arguments.
-func (v Value) objToValues() []Value {
-	if v.kind != kindStruct {
-		return nil
-	}
-	out := make([]Value, 0, len(v.obj))
-	for _, m := range v.obj {
-		out = append(out, m.Value)
-	}
-	return out
+// phpJSONEncode is the single JSON encoder used by the API, matching PHP's
+// json_encode escaping ("/" escaped as "\/", ">" and "&" left untouched).
+func phpJSONEncode(v Value) ([]byte, error) {
+	return phpcompat.EncodeJSON(v.toInterface())
 }

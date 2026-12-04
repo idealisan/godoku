@@ -33,21 +33,20 @@ type ParserRenderer struct {
 
 var (
 	_ web.PageRenderer = (*ParserRenderer)(nil)
-	_ apiRenderer      = (*ParserRenderer)(nil)
+	_ wiki.Renderer    = (*ParserRenderer)(nil)
 )
 
-// apiRenderer is a local copy of api.Renderer's method set, used for the
-// compile-time assertion above without importing internal/api (which would
-// create an adapters -> api dependency; the real assignment happens in cmd).
-type apiRenderer interface {
-	Render(ctx context.Context, id wiki.PageID, text string) (string, error)
-}
-
-// Render implements api.Renderer: return the parser body for the API's
-// dokuwiki.getPageHTML method.
-func (r *ParserRenderer) Render(_ context.Context, _ wiki.PageID, text string) (string, error) {
-	body, _ := r.Parser.Render(text)
-	return body, nil
+// Render implements wiki.Renderer for the remote API. The parser config is
+// pinned to the per-request RenderContext so internal links, section edit
+// markers and media URLs match the PHP renderer for the current page.
+func (r *ParserRenderer) Render(_ context.Context, rc wiki.RenderContext, text string) (wiki.RenderedPage, error) {
+	cfg := r.Parser.Config()
+	cfg.PageID = string(rc.PageID)
+	cfg.BaseURL = rc.BaseURL
+	cfg.SiteURL = rc.SiteURL
+	cfg.MediaSalt = rc.MediaSalt
+	body, _ := parser.New(cfg).Render(text)
+	return wiki.RenderedPage{Body: body}, nil
 }
 
 // RenderPage implements web.PageRenderer.

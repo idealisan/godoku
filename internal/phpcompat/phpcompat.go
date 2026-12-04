@@ -8,7 +8,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // Hsc mirrors PHP hsc(): htmlspecialchars with ENT_QUOTES|ENT_SUBSTITUTE|ENT_HTML401.
@@ -137,13 +136,24 @@ func writeJSONString(b *bytes.Buffer, s string, isKey bool) {
 		case '/':
 			b.WriteString(`\/`)
 		default:
-			if r < 0x20 {
-				b.WriteString(`\u00`)
+			if r < 0x20 || r > 0x7e {
+				// PHP json_encode escapes all non-ASCII code points as \uXXXX
+				// (surrogate pairs for supplementary planes).
 				const hex = "0123456789abcdef"
-				b.WriteByte(hex[(r>>4)&0xf])
-				b.WriteByte(hex[r&0xf])
-			} else if r == utf8.RuneError {
-				b.WriteString(`\ufffd`)
+				writeHex := func(v rune) {
+					b.WriteString(`\u`)
+					b.WriteByte(hex[(v>>12)&0xf])
+					b.WriteByte(hex[(v>>8)&0xf])
+					b.WriteByte(hex[(v>>4)&0xf])
+					b.WriteByte(hex[v&0xf])
+				}
+				if r > 0xffff {
+					r -= 0x10000
+					writeHex(0xd800 + (r >> 10))
+					writeHex(0xdc00 + (r & 0x3ff))
+				} else {
+					writeHex(r)
+				}
 			} else {
 				b.WriteRune(r)
 			}
@@ -170,11 +180,11 @@ func FormatFloat(f float64) string {
 		if !strings.HasPrefix(exp, "-") && !strings.HasPrefix(exp, "+") {
 			exp = "+" + exp
 		}
-		// PHP uses two-digit exponents: E-06, E+20.
+		// Go emits E-06 / E+20; PHP prints unpadded exponents (E-6, E+20).
 		sign := exp[0:1]
-		digits := exp[1:]
-		for len(digits) < 2 {
-			digits = "0" + digits
+		digits := strings.TrimLeft(exp[1:], "0")
+		if digits == "" {
+			digits = "0"
 		}
 		return mant + "E" + sign + digits
 	}
