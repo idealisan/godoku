@@ -2,6 +2,8 @@
 // byte-compatible with the PHP reference implementation (inc/parser/xhtml.php).
 package parser
 
+import "github.com/idealisan/godoku/internal/wiki"
+
 // Config pins the environment-dependent parts of the rendered output so that
 // golden fixtures generated from the PHP implementation are reproducible.
 //
@@ -13,6 +15,8 @@ type Config struct {
 	SiteURL string
 	// PageID is the ID of the page being rendered ($ID).
 	PageID string
+	// Lang is the interface language ($conf['lang']).
+	Lang string
 	// MediaSalt is the salt used for media resize tokens (auth_cookiesalt()).
 	MediaSalt string
 	// Interwiki maps shortcuts to URL templates containing "{NAME}".
@@ -26,8 +30,6 @@ type Config struct {
 	// MaxSectionLevel is $conf['maxseclevel']; headings above this level do
 	// not get section edit markers.
 	MaxSectionLevel int
-	// PageExists resolves internal links against the store.
-	PageExists func(string) bool
 	// ExistingMedia lists media IDs that exist in the reference data dir.
 	ExistingMedia map[string]bool
 	// RelNofollow is $conf['relnofollow'].
@@ -40,6 +42,19 @@ type Config struct {
 	TargetInterwiki string
 	// UseSlash is $conf['useslash'].
 	UseSlash bool
+	// KeepDeaccent disables the PHP default Latin deaccenting in cleanID.
+	KeepDeaccent bool
+	// PageExists resolves internal link existence. Nil treats all pages as
+	// missing (the golden-fixture default).
+	PageExists wiki.PageExistsFunc
+	// MediaExists resolves media ID existence for non-image media links.
+	MediaExists func(string) bool
+	// FootnoteStart pins the first footnote ID (PHP static counter emulation).
+	FootnoteStart int
+	// TOPTocLevel/MaxTocLevel/TocMinHeads mirror the PHP TOC thresholds.
+	TOPTocLevel int
+	MaxTocLevel int
+	TocMinHeads int
 }
 
 // DefaultConfig returns the configuration used to generate the golden
@@ -52,10 +67,25 @@ func DefaultConfig() Config {
 		MediaSalt:       "test",
 		Interwiki:       defaultInterwiki(),
 		Acronyms:        defaultAcronyms(),
+		Entities:        map[string]string{},
+		Smileys:         defaultSmileys(),
 		MaxSectionLevel: 3,
 		RelNofollow:     true,
+		TOPTocLevel:     1,
+		MaxTocLevel:     3,
+		TocMinHeads:     3,
 		ExistingMedia: map[string]bool{
 			"wiki:dokuwiki-128.png": true,
+		},
+		// Pages present in the PHP reference data dir at golden-generation
+		// time. page_exists() is injected through Config so golden tests and
+		// production both resolve existence consistently.
+		PageExists: func(id wiki.PageID) bool {
+			switch string(id) {
+			case "wiki:dokuwiki", "wiki:syntax":
+				return true
+			}
+			return false
 		},
 	}
 }
@@ -81,17 +111,50 @@ func defaultInterwiki() map[string]string {
 // defaultAcronyms mirrors conf/acronyms.conf entries used by the bundled
 // wiki pages.
 func defaultAcronyms() map[string]string {
+	// Mirrors conf/acronyms.conf. The full PHP table is used so that
+	// interwiki link names (which are not passed through inline parsing) and
+	// ordinary prose agree with the reference renderer.
 	return map[string]string{
-		"HTML": "HyperText Markup Language",
-		"URL":  "Uniform Resource Locator",
-		"URI":  "Uniform Resource Identifier",
-		"API":  "Application Programming Interface",
-		"CSS":  "Cascading Style Sheets",
-		"FAQ":  "Frequently Asked Questions",
-		"RFC":  "Request for Comments",
-		"TOC":  "Table of Contents",
-		"ACL":  "Access Control List",
-		"GUI":  "Graphical User Interface",
-		"OS":   "Operating System",
+		"ACL": "Access Control List", "AFAICS": "As far as I can see",
+		"AFAIK": "As far as I know", "AFAIR": "As far as I remember",
+		"API": "Application Programming Interface", "ASAP": "As soon as possible",
+		"ASCII": "American Standard Code for Information Interchange",
+		"BTW":   "By the way", "CMS": "Content Management System",
+		"CSS": "Cascading Style Sheets", "DNS": "Domain Name System",
+		"EOF": "End of file", "EOL": "End of line", "EOM": "End of message",
+		"EOT": "End of text", "FAQ": "Frequently Asked Questions",
+		"FTP": "File Transfer Protocol", "FOSS": "Free & Open-Source Software",
+		"FLOSS": "Free/Libre and Open Source Software", "FUD": "Fear, Uncertainty, and Doubt",
+		"FYI": "For your information", "GB": "Gigabyte", "GHz": "Gigahertz",
+		"GPL": "GNU General Public License", "GUI": "Graphical User Interface",
+		"HTML": "HyperText Markup Language", "IANAL": "I am not a lawyer (but)",
+		"IE": "Internet Explorer", "IP": "Internet Protocol",
+		"JSON": "JavaScript Object Notation", "OS": "Operating System",
+		"PDF": "Portable Document Format", "PHP": "PHP: Hypertext Preprocessor",
+		"RFC": "Request for Comments", "RSS": "Really Simple Syndication",
+		"SQL": "Structured Query Language", "TOC": "Table of Contents",
+		"URI": "Uniform Resource Identifier", "URL": "Uniform Resource Locator",
+		"UTF-8": "8-bit Unicode Transformation Format", "WWW": "World Wide Web",
+		"XHTML": "Extensible HyperText Markup Language",
+	}
+}
+
+// defaultEntities mirrors conf/entities.conf. Order is significant.
+var defaultEntities = [][2]string{
+	{"<->", "↔"}, {"->", "→"}, {"<-", "←"}, {"<=>", "⇔"}, {"=>", "⇒"}, {"<=", "⇐"},
+	{">>", "»"}, {"<<", "«"}, {"---", "—"}, {"--", "–"}, {"(c)", "©"}, {"(tm)", "™"},
+	{"(r)", "®"}, {"...", "…"},
+}
+
+// defaultSmileys mirrors conf/smileys.conf.
+func defaultSmileys() map[string]string {
+	return map[string]string{
+		"8-)": "cool.svg", "8-O": "eek.svg", "8-o": "eek.svg", ":-(": "sad.svg",
+		":-)": "smile.svg", "=)": "smile2.svg", ":-/": "doubt.svg", ":-\\": "doubt2.svg",
+		":-?": "confused.svg", ":-D": "biggrin.svg", ":-P": "razz.svg", ":-o": "surprised.svg",
+		":-O": "surprised.svg", ":-x": "silenced.svg", ":-X": "silenced.svg",
+		":-|": "neutral.svg", ";-)": "wink.svg", "m(": "facepalm.svg", "^_^": "fun.svg",
+		":?:": "question.svg", ":!:": "exclaim.svg", "LOL": "lol.svg",
+		"FIXME": "fixme.svg", "DELETEME": "deleteme.svg",
 	}
 }

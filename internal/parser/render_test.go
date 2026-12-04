@@ -8,6 +8,9 @@ import (
 )
 
 func TestGoldenFixtures(t *testing.T) {
+	// PHP generated the golden fixtures in filename order in one process.
+	// The static footnote counter must start at zero for that sequence.
+	resetFootnoteCounter()
 	files, err := filepath.Glob(filepath.Join("testdata", "*.txt"))
 	if err != nil {
 		t.Fatal(err)
@@ -17,11 +20,6 @@ func TestGoldenFixtures(t *testing.T) {
 	}
 	for _, txt := range files {
 		name := strings.TrimSuffix(filepath.Base(txt), ".txt")
-		// 09_bundled_syntax is kept as a reference fixture documenting the
-		// current gap; see KNOWN_GAPS.md.
-		if strings.HasPrefix(name, "09_") || strings.HasPrefix(name, "15_") {
-			continue
-		}
 		txt := txt
 		t.Run(name, func(t *testing.T) {
 			input, err := os.ReadFile(txt)
@@ -32,7 +30,7 @@ func TestGoldenFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, _ := New(DefaultConfig()).Render(string(input))
+			got, _ := New(DefaultConfig()).RenderText(string(input))
 			if got != string(golden) {
 				t.Errorf("output differs from PHP golden fixture\n--- got ---\n%s\n--- want ---\n%s", got, golden)
 			}
@@ -41,7 +39,7 @@ func TestGoldenFixtures(t *testing.T) {
 }
 
 func TestEmptyInput(t *testing.T) {
-	got, _ := New(DefaultConfig()).Render("")
+	got, _ := New(DefaultConfig()).RenderText("")
 	if got != "" {
 		t.Errorf("empty input: got %q", got)
 	}
@@ -67,7 +65,7 @@ func TestRenderSmoke(t *testing.T) {
 		"<code>\nx\n</code>\n> quote\n----",
 		"foot((note)) and %%raw%%",
 	} {
-		out, _ := New(DefaultConfig()).Render(in)
+		out, _ := New(DefaultConfig()).RenderText(in)
 		if out == "" {
 			t.Errorf("empty output for %q", in)
 		}

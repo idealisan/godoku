@@ -22,31 +22,7 @@ var (
 // oriented: the fixtures exercise Latin text, where this matches PHP's
 // Utf8\Clean behavior.
 func cleanID(id string, cfg Config) string {
-	id = strings.TrimSpace(id)
-	id = strings.ToLower(id)
-	if cfg.UseSlash {
-		id = strings.NewReplacer(";", ":", "/", ":").Replace(id)
-	} else {
-		id = strings.NewReplacer(";", ":_", "/", ":_").Replace(id)
-	}
-	var b strings.Builder
-	for _, r := range id {
-		switch {
-		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
-			b.WriteRune('_')
-		case unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-' || r == ':' || r == '.':
-			b.WriteRune(r)
-		}
-		// All other characters (including punctuation and specials) are removed.
-	}
-	id = b.String()
-	id = collapseRunes(id, '_')
-	id = collapseRunes(id, ':')
-	id = strings.Trim(id, ":._-")
-	id = regexp.MustCompile(`:[_\-\.]+:`).ReplaceAllString(id, ":")
-	id = regexp.MustCompile(`[_\-\.]+:`).ReplaceAllString(id, ":")
-	id = regexp.MustCompile(`:[_\-\.]+`).ReplaceAllString(id, ":")
-	return id
+	return cleanIDForParser(id, cfg)
 }
 
 func collapseRunes(s string, r rune) string {
@@ -152,6 +128,23 @@ func idFilter(id string) string {
 
 func isExternal(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "ftp://")
+}
+
+// mediaIsImage reports whether the media extension is directly embeddable.
+func mediaIsImage(src string) bool {
+	ext := fileExtension(src)
+	switch ext {
+	case "gif", "jpg", "jpeg", "png", "webp", "svg", "bmp", "ico", "apng", "avif", "tif", "tiff":
+		return true
+	}
+	return false
+}
+
+func pathBase(s string) string {
+	if i := strings.LastIndex(s, ":"); i >= 0 {
+		return s[i+1:]
+	}
+	return s
 }
 
 func mediaToken(id, w, h, salt string) string {

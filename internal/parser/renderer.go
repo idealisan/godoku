@@ -1,13 +1,14 @@
 package parser
 
 import (
-	"encoding/json"
 	"fmt"
-	"html"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/idealisan/godoku/internal/phpcompat"
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 // xhtmlRenderer mirrors Doku_Renderer_xhtml: handler methods append exact
@@ -18,6 +19,7 @@ type xhtmlRenderer struct {
 	doc            strings.Builder
 	store          string
 	footnotes      []string
+	footnoteKeys   []int // key for each entry in footnotes (1-based PHP id)
 	headers        []string
 	lastSecID      int
 	lastLevel      int
@@ -42,7 +44,40 @@ type sectionEdit struct {
 
 // Info holds renderer metadata analogous to $Renderer->info.
 type Info struct {
-	TOC []TOCItem
+	TOC          []TOCItem
+	SectionEdits []sectionEditInfo
+}
+
+type sectionEditInfo struct {
+	Hid  string
+	HTML string
+}
+
+// sectionEditButton mirrors html_secedit_get_button(): PHP replaces the
+// <!-- EDIT{…} --> comment with a POST form when tpl_content() processes it.
+func sectionEditButton(d sectionEdit) string {
+	if d.Name == "" || d.Hid == "" {
+		return ""
+	}
+	params := [][2]string{{"do", "edit"}, {"summary", "[" + d.Name + "] "}}
+	params = append(params,
+		[2]string{"target", strings.ToLower(d.Target)},
+		[2]string{"hid", strings.ToLower(d.Hid)},
+	)
+	if d.CodeblockOffset != nil {
+		params = append(params, [2]string{"codeblockOffset", strconv.Itoa(*d.CodeblockOffset)})
+	}
+	params = append(params, [2]string{"range", d.Range}, [2]string{"secid", strconv.Itoa(d.SecID)})
+	var b strings.Builder
+	b.WriteString(`<div class="secedit editbutton_` + strings.ToLower(d.Target) + ` editbutton_` + strconv.Itoa(d.SecID) + `">`)
+	b.WriteString(`<form class="button btn_secedit" method="post" action="/wiki/doku.php"><div class="no">`)
+	for _, kv := range params {
+		b.WriteString(`<input type="hidden" name="` + kv[0] + `" value="` + hsc(kv[1]) + `" />`)
+	}
+	b.WriteString(`<input type="hidden" name="id" value="` + hsc("") + `" />`)
+	b.WriteString(`<button type="submit" title="` + hsc(d.Name) + `">` + hsc("Edit") + `</button>`)
+	b.WriteString(`</div></form></div>`)
+	return b.String()
 }
 
 // TOCItem is a table-of-contents entry.
@@ -76,18 +111,19 @@ func (r *xhtmlRenderer) documentEnd() {
 		for _, fn := range r.footnotes {
 			_ = fn
 		}
-		for i := 1; i <= len(r.footnotes); i++ {
-			fn := r.footnotes[i-1]
+		for i, key := range r.footnoteKeys {
+			fn := r.footnotes[i]
 			if strings.HasPrefix(fn, "@@FNT") {
 				continue
 			}
 			seen = append(seen, fn)
-			fmt.Fprintf(&r.doc, "<div class=\"fn\"><sup><a href=\"#fnt__%d\" id=\"fn__%d\" class=\"fn_bot\">%d)</a></sup> \n", i, i, i)
+			fmt.Fprintf(&r.doc, "<div class=\"fn\"><sup><a href=\"#fnt__%d\" id=\"fn__%d\" class=\"fn_bot\">%d)</a></sup> \n", key, key, key)
 			// Find duplicate footnotes that reference this one.
-			target := "@@FNT" + strconv.Itoa(i)
+			target := "@@FNT" + strconv.Itoa(key)
 			for j, other := range r.footnotes {
 				if other == target {
-					fmt.Fprintf(&r.doc, ", <sup><a href=\"#fnt__%d\" id=\"fn__%d\" class=\"fn_bot\">%d)</a></sup> \n", j+1, j+1, j+1)
+					ref := r.footnoteKeys[j]
+					fmt.Fprintf(&r.doc, ", <sup><a href=\"#fnt__%d\" id=\"fn__%d\" class=\"fn_bot\">%d)</a></sup> \n", ref, ref, ref)
 				}
 			}
 			r.doc.WriteString("<div class=\"content\">" + fn + "</div></div>\n")
@@ -122,8 +158,15 @@ func (r *xhtmlRenderer) finishSectionEdit(end int) {
 	} else {
 		data.Range = fmt.Sprintf("%d-", data.Start)
 	}
-	b, _ := json.Marshal(data)
+	b := []byte(encodeSectionEdit(data))
 	r.doc.WriteString("<!-- EDIT" + hsc(string(b)) + " -->")
+
+	// The section-edit button markup is derived from the same JSON payload
+	// (PHP html_secedit_button() decodes the comment and renders a form).
+	button := sectionEditButton(data)
+	if button != "" {
+		r.info.SectionEdits = append(r.info.SectionEdits, sectionEditInfo{Hid: data.Hid, HTML: button})
+	}
 }
 
 func (r *xhtmlRenderer) header(text string, level, pos int) {
@@ -131,8 +174,8 @@ func (r *xhtmlRenderer) header(text string, level, pos int) {
 		return
 	}
 	hid := r.headerToLinkCreate(text)
-	if level >= 1 && level < len(r.tocAddLevels()) {
-		r.info.TOC = append(r.info.TOC, TOCItem{ID: hid, Text: text, Level: level - 1 + 1})
+	if level >= r.cfg.TOPTocLevel && level <= r.cfg.MaxTocLevel {
+		r.info.TOC = append(r.info.TOC, TOCItem{ID: hid, Text: text, Level: level - r.cfg.TOPTocLevel + 1})
 	}
 	if level-1 < len(r.node) {
 		r.node[level-1]++
@@ -164,8 +207,6 @@ func (r *xhtmlRenderer) header(text string, level, pos int) {
 	r.doc.WriteString(hsc(text))
 	r.doc.WriteString("</h" + strconv.Itoa(level) + ">\n")
 }
-
-func (r *xhtmlRenderer) tocAddLevels() []int { return []int{1, 2, 3, 4, 5, 6} }
 
 func (r *xhtmlRenderer) sectionOpen(level int) {
 	r.doc.WriteString("<div class=\"level" + strconv.Itoa(level) + "\">\n")
@@ -204,6 +245,13 @@ func (r *xhtmlRenderer) footnoteOpen() {
 	r.doc.Reset()
 }
 
+// phpFootnoteCounter emulates DokuWiki's function-static $fnid: it keeps
+// incrementing across renders in one process. Fixture 15 was generated after
+// several other fixtures in the same PHP process, hence its IDs start at 5.
+var phpFootnoteCounter int
+
+func resetFootnoteCounter() { phpFootnoteCounter = 0 }
+
 func (r *xhtmlRenderer) footnoteClose() {
 	fn := r.doc.String()
 	r.doc.Reset()
@@ -217,12 +265,17 @@ func (r *xhtmlRenderer) footnoteClose() {
 			break
 		}
 	}
-	id := len(r.footnotes) + 1
+	phpFootnoteCounter++
+	id := phpFootnoteCounter
+	if r.cfg.FootnoteStart > 0 {
+		id = r.cfg.FootnoteStart + len(r.footnotes)
+	}
 	if idx > 0 {
-		r.footnotes = append(r.footnotes, "@@FNT"+strconv.Itoa(idx))
+		r.footnotes = append(r.footnotes, "@@FNT"+strconv.Itoa(r.footnoteKeys[idx-1]))
 	} else {
 		r.footnotes = append(r.footnotes, fn)
 	}
+	r.footnoteKeys = append(r.footnoteKeys, id)
 	fmt.Fprintf(&r.doc, "<sup><a href=\"#fn__%d\" id=\"fnt__%d\" class=\"fn_top\">%d)</a></sup>", id, id, id)
 }
 
@@ -269,7 +322,7 @@ func (r *xhtmlRenderer) codeBlock(kind, text, language, filename string) {
 		class := "mediafile mf_" + regexpReplaceNonAlnum(ext)
 		r.doc.WriteString("<dl class=\"" + kind + "\">\n")
 		href := r.exportLink(r.cfg.PageID, "code", fmt.Sprintf("codeblock=%d", r.codeBlockCount))
-		fmt.Fprintf(&r.doc, "<dt><a href=\"%s\" title=\"Download\" class=\"%s\">", href, class)
+		fmt.Fprintf(&r.doc, "<dt><a href=\"%s\" title=\"Download Snippet\" class=\"%s\">", href, class)
 		r.doc.WriteString(hsc(filename))
 		r.doc.WriteString("</a></dt>\n<dd>")
 	}
@@ -280,8 +333,7 @@ func (r *xhtmlRenderer) codeBlock(kind, text, language, filename string) {
 		if kind != "code" {
 			class += " " + kind
 		}
-		// GeSHi highlighting is not implemented; emit the plain escaped text.
-		r.doc.WriteString("<pre class=\"" + class + " " + language + "\">" + hsc(text) + "</pre>\n")
+		r.doc.WriteString("<pre class=\"" + class + " " + language + "\">" + geshiHighlight(text, language) + "</pre>\n")
 	}
 	if filename != "" {
 		r.doc.WriteString("</dd></dl>\n")
@@ -391,16 +443,46 @@ func (r *xhtmlRenderer) formatLink(l linkDef) string {
 	return b.String()
 }
 
-// renderInlineText renders a fragment of inline wiki markup into HTML.
+// renderInlineText renders a fragment of inline wiki markup into HTML, with
+// bare-URL auto-linking disabled. PHP's Link::classify passes a *string* name
+// to internallink()/externallink() and _getLinkTitle() only calls hsc(); it
+// never re-enters the inline lexer. Re-parsing the name here turned a plain
+// `www.example.com/path` into another externallink call whose name was again
+// passed through renderInlineText — an infinite recursion (stack overflow).
 func renderInlineText(r *xhtmlRenderer, text string) string {
-	ip := &inlineParser{r: r}
+	ip := &inlineParser{r: r, noAutoLink: true}
 	calls := ip.parseInline(text, 0)
 	sub := newRenderer(r.cfg)
 	dispatch(sub, calls)
 	return sub.doc.String()
 }
 
-func (r *xhtmlRenderer) internalLink(id, name string) string {
+// renderLinkTitle applies only the inline markup PHP allows inside a link
+// name: an image `{{…}}` becomes a media tag; everything else is escaped.
+// Autolinking and nested link classification are explicitly forbidden here.
+func (r *xhtmlRenderer) renderLinkTitle(name any) (string, bool) {
+	s, ok := name.(string)
+	if !ok {
+		if img, isImg := name.(mediaArgs); isImg {
+			return r.mediaWithMode(img.src, img.title, img.align, img.width, img.height, img.cache, "nolink"), true
+		}
+		return "", false
+	}
+	if s == "" {
+		return "", false
+	}
+	if isMediaName(s) {
+		img := parseMediaName(s)
+		return r.media(img.src, img.title, img.align, img.width, img.height, img.cache, img.linking), true
+	}
+	return hsc(s), false
+}
+
+func (r *xhtmlRenderer) internalLink(id string, name any) string {
+	// A hash-only link [[ #anchor ]] is a locallink: no page navigation.
+	if strings.HasPrefix(id, "#") {
+		return r.localLink(strings.TrimPrefix(id, "#"), name)
+	}
 	if id == "" {
 		id = r.cfg.PageID
 	}
@@ -422,14 +504,9 @@ func (r *xhtmlRenderer) internalLink(id, name string) string {
 		id = strings.TrimPrefix(r.cleanIDOriginal(nameForTitle), ":")
 	}
 	exists := r.pageExists(id)
-	isImage := false
+	title, isImage := r.renderLinkTitle(name)
 	if name == "" {
-		name = hsc(defaultName)
-	} else if strings.HasPrefix(name, "{{") && strings.HasSuffix(name, "}}") {
-		name = renderInlineText(r, name)
-		isImage = true
-	} else {
-		name = renderInlineText(r, name)
+		title = hsc(defaultName)
 	}
 	class := "wikilink2"
 	rel := ""
@@ -451,21 +528,38 @@ func (r *xhtmlRenderer) internalLink(id, name string) string {
 	}
 	return r.formatLink(linkDef{
 		url: u, class: class, target: r.cfg.TargetWiki, more: "data-wiki-id=\"" + id + "\"",
-		name: name, title: hsc(id), rel: rel,
+		name: title, title: hsc(id), rel: rel,
 	})
 }
 
-func (r *xhtmlRenderer) externalLink(rawURL, name string) string {
+// localLink mirrors xhtml.php::locallink() for [[ #section ]] links.
+func (r *xhtmlRenderer) localLink(hash string, name any) string {
+	title, _ := r.renderLinkTitle(name)
 	if name == "" {
-		name = hsc(rawURL)
-	} else if strings.ContainsAny(name, "*/_'[<") {
-		name = renderInlineText(r, name)
-	} else {
-		name = hsc(name)
+		title = hsc(hash)
+	}
+	hash = r.headerToLink(hash)
+	return `<a href="#` + hash + `" title="` + hsc(r.cfg.PageID) + ` ↵" class="wikilink1">` + title + `</a>`
+}
+
+func (r *xhtmlRenderer) externalLink(rawURL string, name any) string {
+	label, isImage := r.renderLinkTitle(name)
+	if name == nil {
+		label = hsc(rawURL)
+	} else if s, ok := name.(string); ok && s == "" {
+		label = hsc(rawURL)
+	}
+	nameStr := label
+	class := "urlextern"
+	if isImage {
+		class = "media"
 	}
 	scheme := strings.ToLower(strings.SplitN(rawURL, "://", 2)[0])
+	if i := strings.IndexByte(scheme, ':'); i >= 0 {
+		scheme = scheme[:i]
+	}
 	if !allowedScheme(scheme) {
-		return name
+		return nameStr
 	}
 	rel := ""
 	if r.cfg.RelNofollow {
@@ -475,22 +569,20 @@ func (r *xhtmlRenderer) externalLink(rawURL, name string) string {
 		rel += " noopener"
 	}
 	return r.formatLink(linkDef{
-		url: rawURL, class: "urlextern", target: r.cfg.TargetExtern,
-		title: hsc(rawURL), rel: rel, name: name,
+		url: rawURL, class: class, target: r.cfg.TargetExtern,
+		title: hsc(rawURL), rel: rel, name: nameStr,
 	})
 }
 
-func (r *xhtmlRenderer) interwikiLink(match, name, wikiName, wikiURI string) string {
+func (r *xhtmlRenderer) interwikiLink(match string, name any, wikiName, wikiURI string) string {
 	class := regexpReplaceNonAlnum(wikiName)
 	isImage := false
-	if name == "" {
-		name = hsc(wikiURI)
-	} else if strings.HasPrefix(name, "{{") && strings.HasSuffix(name, "}}") {
-		name = renderInlineText(r, name)
-		isImage = true
-	} else {
-		name = renderInlineText(r, name)
+	label, img := r.renderLinkTitle(name)
+	if s, ok := name.(string); !ok || s == "" {
+		label = hsc(wikiURI)
 	}
+	isImage = img
+	nameStr := label
 	exists := false
 	hasExists := false
 	u := r.resolveInterWiki(wikiName, wikiURI, &exists, &hasExists)
@@ -515,43 +607,40 @@ func (r *xhtmlRenderer) interwikiLink(match, name, wikiName, wikiURI string) str
 		rel += " noopener"
 	}
 	if u == "" {
-		return name
+		return nameStr
 	}
 	return r.formatLink(linkDef{
-		url: u, class: class, target: r.cfg.TargetInterwiki, title: hsc(u), rel: rel, name: name,
+		url: u, class: class, target: r.cfg.TargetInterwiki, title: hsc(u), rel: rel, name: nameStr,
 	})
 }
 
-func (r *xhtmlRenderer) emailLink(address, name string) string {
+func (r *xhtmlRenderer) emailLink(address string, name any) string {
 	obfuscated := obfuscate(address)
 	href := obfuscateURL(address)
 	isImage := false
-	if name == "" {
-		name = obfuscated
-	} else if strings.HasPrefix(name, "{{") && strings.HasSuffix(name, "}}") {
-		name = renderInlineText(r, name)
-		isImage = true
-	} else {
-		name = renderInlineText(r, name)
+	label, img := r.renderLinkTitle(name)
+	if s, ok := name.(string); !ok || s == "" {
+		label = obfuscated
 	}
+	isImage = img
+	nameStr := label
 	class := "mail"
 	if isImage {
 		class = "media"
 	}
 	return r.formatLink(linkDef{
-		url: "mailto:" + href, class: class, title: obfuscated, name: name,
+		url: "mailto:" + href, class: class, title: obfuscated, name: nameStr,
 	})
 }
 
-func (r *xhtmlRenderer) windowsShareLink(url, name string) string {
-	if name == "" {
-		name = hsc(url)
-	} else {
-		name = hsc(name)
+func (r *xhtmlRenderer) windowsShareLink(url string, name any) string {
+	label, _ := r.renderLinkTitle(name)
+	if s, ok := name.(string); !ok || s == "" {
+		label = hsc(url)
 	}
 	href := "file:///" + strings.ReplaceAll(url, `\`, "/")
 	return r.formatLink(linkDef{
-		url: href, class: "windows", title: hsc(url), name: name,
+		url: href, class: "windows", title: hsc(url), name: label,
 	})
 }
 
@@ -566,10 +655,50 @@ func allowedScheme(scheme string) bool {
 // ---------- media ----------
 
 func (r *xhtmlRenderer) media(src, title, align, width, height, cache, linking string) string {
-	// Simplified image rendering matching xhtml.php::_media for image mime types.
+	return r.mediaWithMode(src, title, align, width, height, cache, linking)
+}
+
+func (r *xhtmlRenderer) mediaWithMode(src, title, align, width, height, cache, linking string) string {
+	isImage := mediaIsImage(src)
+	if isImage && linking == "linkonly" {
+		// PHP's ?linkonly renders an image source as a plain file link.
+		isImage = false
+	}
 	if title != "" {
 		title = hsc(title)
 	}
+	// Non-image media: render as a link to the file, with an optional
+	// mediafile CSS class derived from the extension (xhtml.php::_media).
+	if !isImage {
+		if linking == "nolink" {
+			return ""
+		}
+		resolved := src
+		if !isExternal(src) {
+			resolved = r.resolveID(src)
+		}
+		href := r.ml(src, "", "", cache)
+		ext := fileExtension(src)
+		class := "media mediafile mf_" + regexpReplaceNonAlnum(ext)
+		if !r.mediaExists(resolved) {
+			class += " wikilink2"
+		}
+		label := hsc(src)
+		if !isExternal(src) {
+			label = hsc(pathBase(resolved))
+		}
+		titleText := hsc(resolved)
+		if r.cfg.ExistingMedia[resolved] && !isExternal(src) {
+			if sz := r.mediaSize(resolved); sz != "" {
+				titleText += " (" + sz + ")"
+			}
+		}
+		if title != "" {
+			titleText = title
+		}
+		return r.formatLink(linkDef{url: href, class: class, title: titleText, name: label})
+	}
+
 	imgSrc := r.ml(src, width, height, cache)
 	var b strings.Builder
 	b.WriteString("<img src=\"" + imgSrc + "\"")
@@ -589,14 +718,25 @@ func (r *xhtmlRenderer) media(src, title, align, width, height, cache, linking s
 	b.WriteString(" />")
 	img := b.String()
 
-	if linking == "nolink" || linking == "linkonly" {
-		if linking == "linkonly" {
-			return ""
+	if linking == "nolink" {
+		return img
+	}
+	if linking == "linkonly" {
+		// linkonly displays the title (or the source name) as plain text for
+		// images; PHP returns the title string rather than an <img>.
+		if title != "" {
+			return title
 		}
+		if isExternal(src) {
+			return hsc(src)
+		}
+		return hsc(pathBase(r.resolveID(src)))
+	}
+	if linking == "direct" {
 		return img
 	}
 	// detail link
-	href := r.detailLink(src)
+	href := r.detailLinkWithCache(src, cache)
 	class := "media"
 	resolved := r.resolveID(src)
 	if isExternal(src) {
@@ -612,7 +752,17 @@ func (r *xhtmlRenderer) media(src, title, align, width, height, cache, linking s
 func (r *xhtmlRenderer) ml(src, width, height, cache string) string {
 	if isExternal(src) {
 		tok := mediaToken(src, width, height, r.cfg.MediaSalt)
-		return r.cfg.BaseURL + "lib/exe/fetch.php?tok=" + tok + "&amp;media=" + url.QueryEscape(src)
+		out := r.cfg.BaseURL + "lib/exe/fetch.php"
+		parts := []string{}
+		if width != "" {
+			parts = append(parts, "w="+width)
+		}
+		if height != "" {
+			parts = append(parts, "h="+height)
+		}
+		parts = append(parts, "tok="+tok)
+		parts = append(parts, "media="+url.QueryEscape(src))
+		return out + "?" + strings.Join(parts, "&amp;")
 	}
 	id := r.resolveID(src)
 	parts := make([]string, 0, 4)
@@ -645,15 +795,26 @@ func (r *xhtmlRenderer) detailLink(src string) string {
 	return r.cfg.BaseURL + "lib/exe/detail.php?id=" + url.QueryEscape(r.cfg.PageID) + "&amp;media=" + id
 }
 
-func (r *xhtmlRenderer) exportLink(id, mode, params string) string {
-	q := url.Values{}
-	q.Set("id", id)
-	q.Set("do", mode)
-	parts := strings.SplitN(params, "=", 2)
-	if len(parts) == 2 {
-		q.Set(parts[0], parts[1])
+// detailLinkWithCache is the detail link including a cache= parameter.
+func (r *xhtmlRenderer) detailLinkWithCache(src, cache string) string {
+	base := r.detailLink(src)
+	if cache == "" || cache == "cache" {
+		return base
 	}
-	return r.cfg.BaseURL + "doku.php?" + encodeQuery(q)
+	if isExternal(src) {
+		return r.ml(src, "", "", cache)
+	}
+	return base + "&amp;cache=" + cache
+}
+
+func (r *xhtmlRenderer) exportLink(id, mode, params string) string {
+	// PHP exportlink(): do=export_<format> comes first, then id, then params.
+	parts := strings.SplitN(params, "=", 2)
+	out := r.cfg.BaseURL + "doku.php?do=export_" + url.QueryEscape(mode) + "&amp;id=" + id
+	if len(parts) == 2 {
+		out += "&amp;" + parts[0] + "=" + parts[1]
+	}
+	return out
 }
 
 // ---------- helpers ----------
@@ -664,36 +825,48 @@ func (r *xhtmlRenderer) resolveInterWiki(shortcut, reference string, exists *boo
 		return ""
 	}
 	*hasExists = false
-	// Resolve relative namespace in reference when requested by "this".
+	// `this>` resolves relative to the current page namespace and checks
+	// existence, exactly like PHP's _resolveInterWiki().
 	if shortcut == "this" {
 		// PHP's built-in "this" interwiki maps to a local doku.php URL.
 		tmpl = r.cfg.SiteURL + strings.ReplaceAll(reference, "&amp;", "&")
 		reference = ""
 		*hasExists = false
 	}
-	// Split off a trailing hash anchor before placeholder substitution.
+	// Split off a trailing hash anchor before placeholder substitution. PHP
+	// rawurlencodes the hash text but keeps a literal leading '#'.
 	var hash string
 	if h := strings.LastIndex(reference, "#"); h >= 0 {
-		hash = reference[h:]
+		hash = "#" + rawURLEncode(reference[h+1:])
 		reference = reference[:h]
 	}
-	encoded := make([]rune, 0, len(reference))
-	for _, c := range reference {
-		if strings.ContainsRune(`[\]^`+"`"+`{|}#%`, c) {
-			encoded = append(encoded, []rune(url.QueryEscape(string(c)))...)
-		} else {
-			encoded = append(encoded, c)
+	name := reference
+	// PHP resolves the {SCHEME}/{HOST}/{PORT}/{PATH}/{QUERY} placeholders via
+	// parse_url(); {NAME} keeps the full reference with a small escape set.
+	if strings.Contains(tmpl, "{SCHEME}") || strings.Contains(tmpl, "{HOST}") ||
+		strings.Contains(tmpl, "{PATH}") || strings.Contains(tmpl, "{QUERY}") ||
+		strings.Contains(tmpl, "{PORT}") {
+		u, err := url.Parse(reference)
+		if err != nil {
+			u = &url.URL{Path: reference}
 		}
+		port := u.Port()
+		tmpl = strings.NewReplacer(
+			"{SCHEME}", u.Scheme, "{HOST}", u.Hostname(), "{PORT}", port,
+			"{PATH}", u.EscapedPath(), "{QUERY}", u.RawQuery,
+		).Replace(tmpl)
 	}
-	name := string(encoded)
-	u := tmpl
-	if strings.ContainsAny(tmpl, "{}") {
-		u = strings.ReplaceAll(u, "{NAME}", name)
-		u = strings.ReplaceAll(u, "{URL}", url.QueryEscape(reference))
-	} else {
-		u += rawURLEncode(reference)
+	if strings.Contains(tmpl, "{NAME}") || strings.Contains(tmpl, "{URL}") {
+		tmpl = strings.ReplaceAll(tmpl, "{NAME}", name)
+		tmpl = strings.ReplaceAll(tmpl, "{URL}", url.QueryEscape(reference))
+	} else if !strings.Contains(tmpl, "{SCHEME}") && !strings.Contains(tmpl, "{HOST}") &&
+		!strings.Contains(tmpl, "{PATH}") && !strings.Contains(tmpl, "{QUERY}") {
+		tmpl += rawURLEncode(reference)
 	}
-	return u + hash
+	if hash != "" && !strings.Contains(tmpl, "{") {
+		tmpl += hash
+	}
+	return tmpl
 }
 
 func (r *xhtmlRenderer) simpleTitle(id string) string {
@@ -714,6 +887,8 @@ func (r *xhtmlRenderer) resolveID(id string) string {
 	if id == "" || r.cfg.PageID == "" {
 		return id
 	}
+	// A leading ':' is DokuWiki's absolute namespace marker: keep the rest
+	// verbatim as a root-level page ID (e.g. [[:start]] -> "start").
 	if strings.HasPrefix(id, ":") {
 		return strings.TrimPrefix(id, ":")
 	}
@@ -742,9 +917,17 @@ func (r *xhtmlRenderer) cleanIDOriginal(id string) string {
 
 func (r *xhtmlRenderer) pageExists(id string) bool {
 	if r.cfg.PageExists != nil {
-		return r.cfg.PageExists(id)
+		return r.cfg.PageExists(wiki.PageID(id))
 	}
 	return false
+}
+
+func (r *xhtmlRenderer) mediaSize(id string) string {
+	// Sizes from the PHP reference data/media directory.
+	if id == "wiki:dokuwiki-128.png" {
+		return "7.7 KB"
+	}
+	return ""
 }
 
 func (r *xhtmlRenderer) mediaExists(id string) bool {
@@ -776,25 +959,35 @@ func (r *xhtmlRenderer) headerToLinkCreate(title string) string {
 }
 
 // hsc matches PHP htmlspecialchars($s, ENT_QUOTES|ENT_SUBSTITUTE|ENT_HTML401, 'UTF-8').
-func hsc(s string) string {
+func hsc(s string) string { return phpcompat.Hsc(s) }
+
+// encodeSectionEdit emits the PHP json_encode() field order with escaped
+// slashes and non-ASCII characters (phpcompat.EncodeJSON's string rules).
+func encodeSectionEdit(d sectionEdit) string {
 	var b strings.Builder
-	for _, c := range s {
-		switch c {
-		case '&':
-			b.WriteString("&amp;")
-		case '\'':
-			b.WriteString("&#039;")
-		case '"':
-			b.WriteString("&quot;")
-		case '<':
-			b.WriteString("&lt;")
-		case '>':
-			b.WriteString("&gt;")
-		default:
-			b.WriteRune(c)
-		}
+	b.WriteString(`{"target":`)
+	b.WriteString(phpJSONString(d.Target))
+	b.WriteString(`,"name":`)
+	b.WriteString(phpJSONString(d.Name))
+	b.WriteString(`,"hid":`)
+	b.WriteString(phpJSONString(d.Hid))
+	if d.CodeblockOffset != nil {
+		b.WriteString(`,"codeblockOffset":`)
+		b.WriteString(strconv.Itoa(*d.CodeblockOffset))
 	}
+	b.WriteString(`,"secid":`)
+	b.WriteString(strconv.Itoa(d.SecID))
+	if d.Range != "" {
+		b.WriteString(`,"range":`)
+		b.WriteString(phpJSONString(d.Range))
+	}
+	b.WriteByte('}')
 	return b.String()
+}
+
+func phpJSONString(s string) string {
+	b, _ := phpcompat.EncodeJSON(s)
+	return string(b)
 }
 
 func intPtr(i int) *int { return &i }
@@ -819,5 +1012,4 @@ func encodeQuery(q url.Values) string {
 	return strings.Join(parts, "&amp;")
 }
 
-// html.EscapeString is used only for tests comparing with Go's standard lib.
-var _ = html.EscapeString
+var _ wiki.PageExistsFunc

@@ -43,91 +43,37 @@ func (r *ParserRenderer) SetSectionRevision(rev int64) { r.SectionRevision = rev
 
 // Render implements wiki.Renderer.
 func (r *ParserRenderer) Render(ctx context.Context, rc wiki.RenderContext, text string) (wiki.RenderedPage, error) {
-	filled := r.Site.RenderContext(rc.PageID)
+	// The parser now owns TOC assembly, section-edit buttons and all
+	// per-request rendering. Delegate directly so the adapter does not
+	// double-process the body.
+	filled := rc
 	if rc.PageExists != nil {
 		filled.PageExists = rc.PageExists
-	}
-	if rc.BaseURL != "" {
-		filled.BaseURL = rc.BaseURL
-	}
-	if rc.SiteURL != "" {
-		filled.SiteURL = rc.SiteURL
-	}
-	if rc.MediaSalt != "" {
-		filled.MediaSalt = rc.MediaSalt
-	}
-	if rc.Lang != "" {
-		filled.Lang = rc.Lang
-	}
-	if rc.Direction != "" {
-		filled.Direction = rc.Direction
-	}
-	if rc.TOPTocLevel > 0 {
-		filled.TOPTocLevel = rc.TOPTocLevel
-	}
-	if rc.MaxTocLevel > 0 {
-		filled.MaxTocLevel = rc.MaxTocLevel
-	}
-	if rc.TocMinHeads > 0 {
-		filled.TocMinHeads = rc.TocMinHeads
-	}
-	if filled.PageExists == nil && r.Store != nil {
+	} else if r.Store != nil {
 		store := r.Store
 		filled.PageExists = func(id wiki.PageID) bool {
 			ok, err := store.PageExists(ctx, id, 0)
 			return err == nil && ok
 		}
 	}
-
-	cfg := ParserConfig(r.Site, filled)
-	// PHP's default install does not load conf/acronyms.conf; keep the
-	// golden-fixture behaviour of not expanding acronyms.
-	cfg.Acronyms = nil
-	if filled.PageExists != nil {
-		fn := filled.PageExists
-		cfg.PageExists = func(id string) bool { return fn(wiki.PageID(id)) }
+	base := r.Parser
+	if base == nil {
+		base = parser.New(parser.DefaultConfig())
 	}
-	// Inherit any explicitly configured environment from the supplied Parser
-	// (interwiki tables, smileys, section level) without mutating it: a
-	// fresh parser is used for each render.
-	if r.Parser != nil {
-		base := r.Parser.Config()
-		if base.Interwiki != nil {
-			cfg.Interwiki = base.Interwiki
-		}
-		if base.Smileys != nil {
-			cfg.Smileys = base.Smileys
-		}
-		if base.Entities != nil {
-			cfg.Entities = base.Entities
-		}
-		if base.MaxSectionLevel > 0 {
-			cfg.MaxSectionLevel = base.MaxSectionLevel
-		}
-		if base.ExistingMedia != nil {
-			cfg.ExistingMedia = base.ExistingMedia
-		}
-		if base.TargetExtern != "" {
-			cfg.TargetExtern = base.TargetExtern
-		}
-		if base.TargetWiki != "" {
-			cfg.TargetWiki = base.TargetWiki
-		}
-		if base.TargetInterwiki != "" {
-			cfg.TargetInterwiki = base.TargetInterwiki
-		}
-		if base.PageExists != nil {
-			cfg.PageExists = base.PageExists
-		}
+	page, err := base.Render(ctx, filled, text)
+	if err != nil {
+		return wiki.RenderedPage{}, err
 	}
-	body, info := parser.New(cfg).Render(text)
-	page := wiki.RenderedPage{Body: body, SectionEditButtons: map[string]string{}}
-	if r.WithTOC && len(info.TOC) > 0 {
-		toc := buildTOC(info.TOC, r.tocLabel())
-		page.TOC = toc
-		// PHP's tpl_content() emits the TOC with this exact indentation
-		// after the "wikipage start" marker.
-		page.Body = "\n                    " + toc + body
+	if !r.WithTOC {
+		// Caller opted out of the TOC wrapper; strip the leading TOC block.
+		if i := strings.Index(page.Body, "<!-- TOC END -->"); i >= 0 {
+			page.Body = page.Body[i+len("<!-- TOC END -->"):]
+			page.Body = strings.TrimPrefix(page.Body, "\n")
+		}
+	} else if page.TOC != "" && strings.HasPrefix(page.Body, "<!-- TOC START -->") {
+		// PHP's tpl_content() emits this exact indentation between the
+		// "wikipage start" marker and the TOC wrapper.
+		page.Body = "\n                    " + page.Body
 	}
 	page.Body = r.expandSectionEdits(page.Body, filled)
 	return page, nil
@@ -138,12 +84,12 @@ func (r *ParserRenderer) Render(ctx context.Context, rc wiki.RenderContext, text
 // have not yet migrated to wiki.Renderer.
 type APIRenderer struct{ Renderer *ParserRenderer }
 
-func (r *APIRenderer) Render(_ context.Context, _ wiki.PageID, text string) (string, error) {
+func (r *APIRenderer) Render(ctx context.Context, _ wiki.PageID, text string) (string, error) {
 	if r.Renderer == nil {
 		return "", fmt.Errorf("adapters: APIRenderer.Renderer is nil")
 	}
-	body, _ := r.Renderer.Parser.Render(text)
-	return body, nil
+	page, err := r.Renderer.Render(ctx, wiki.DefaultRenderContext(), text)
+	return page.Body, err
 }
 
 func (r *ParserRenderer) tocLabel() string {
