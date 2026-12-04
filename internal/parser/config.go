@@ -26,6 +26,8 @@ type Config struct {
 	// MaxSectionLevel is $conf['maxseclevel']; headings above this level do
 	// not get section edit markers.
 	MaxSectionLevel int
+	// PageExists resolves internal links against the store.
+	PageExists func(string) bool
 	// ExistingMedia lists media IDs that exist in the reference data dir.
 	ExistingMedia map[string]bool
 	// RelNofollow is $conf['relnofollow'].

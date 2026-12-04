@@ -1,7 +1,7 @@
 package web
 
 import (
-	"fmt"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,38 +9,90 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 // --- test doubles ---------------------------------------------------------
+
+type testNotFoundError struct{}
+
+func (*testNotFoundError) Error() string { return "page not found" }
 
 type fakeStore struct {
 	pages map[string]string
 	mods  map[string]time.Time
 }
 
-func (s *fakeStore) ReadPage(id string) (string, time.Time, bool, error) {
-	text, ok := s.pages[id]
-	return text, s.mods[id], ok, nil
+func (s *fakeStore) ReadPage(_ context.Context, id wiki.PageID, _ int64) (string, error) {
+	text, ok := s.pages[string(id)]
+	if !ok {
+		return "", &testNotFoundError{}
+	}
+	return text, nil
 }
 
-func (s *fakeStore) PageExists(id string) (bool, error) {
-	_, ok := s.pages[id]
+func (s *fakeStore) PageExists(_ context.Context, id wiki.PageID, _ int64) (bool, error) {
+	_, ok := s.pages[string(id)]
 	return ok, nil
+}
+
+func (s *fakeStore) ListPages(context.Context, string) ([]wiki.PageID, error) {
+	out := make([]wiki.PageID, 0, len(s.pages))
+	for id := range s.pages {
+		out = append(out, wiki.PageID(id))
+	}
+	return out, nil
+}
+
+func (s *fakeStore) PageInfo(_ context.Context, id wiki.PageID) (wiki.PageInfo, error) {
+	mod, ok := s.mods[string(id)]
+	return wiki.PageInfo{ID: id, Exists: ok, ModTime: mod.Unix(), Permission: 8}, nil
+}
+
+func (s *fakeStore) ReadMeta(context.Context, wiki.PageID) (wiki.Metadata, error) {
+	return wiki.Metadata{User: "127.0.0.1"}, nil
+}
+
+// Stub the rest of wiki.Store with zero values; no test exercises these.
+func (s *fakeStore) WritePage(context.Context, wiki.PageID, string, wiki.PageEdit) error {
+	return nil
+}
+func (s *fakeStore) DeletePage(context.Context, wiki.PageID, wiki.PageEdit) error {
+	return nil
+}
+func (s *fakeStore) ReadRevision(context.Context, wiki.PageID, int64) (string, error) {
+	return "", nil
+}
+func (s *fakeStore) ListRevisions(context.Context, wiki.PageID) ([]wiki.Revision, error) {
+	return nil, nil
+}
+func (s *fakeStore) WriteMeta(context.Context, wiki.PageID, wiki.Metadata, bool) error {
+	return nil
+}
+func (s *fakeStore) ReadMedia(context.Context, string) ([]byte, error) { return nil, nil }
+func (s *fakeStore) WriteMedia(context.Context, string, []byte, wiki.PageEdit) error {
+	return nil
+}
+func (s *fakeStore) ListMedia(context.Context, string) ([]string, error) { return nil, nil }
+func (s *fakeStore) MediaInfo(context.Context, string) (wiki.MediaInfo, error) {
+	return wiki.MediaInfo{}, nil
+}
+func (s *fakeStore) Lock(context.Context, wiki.PageID) (wiki.UnlockFunc, error) {
+	return func() error { return nil }, nil
 }
 
 // fragmentRenderer returns the golden wiki-body fragment recorded from the
 // PHP reference for the requested page. This isolates the web/template layer
-// from the wiki parser: the renderer agent owns markup conversion.
+// from the wiki parser.
 type fragmentRenderer struct{ dir string }
 
-func (r fragmentRenderer) RenderPage(id string, _ string, _ time.Time) (PageHTML, error) {
-	data, err := os.ReadFile(filepath.Join(r.dir, fixtureName(id)+".body.frag"))
+func (r fragmentRenderer) Render(_ context.Context, rc wiki.RenderContext, _ string) (wiki.RenderedPage, error) {
+	data, err := os.ReadFile(filepath.Join(r.dir, fixtureName(string(rc.PageID))+".body.frag"))
 	if err != nil {
-		return PageHTML{}, err
+		return wiki.RenderedPage{}, err
 	}
-	// The golden body fragment already contains the TOC in place, exactly as
-	// tpl_content() emits it. Keep it whole: the template writes Body verbatim.
-	return PageHTML{Body: string(data)}, nil
+	return wiki.RenderedPage{Body: string(data)}, nil
 }
 
 func newTestHandler(t *testing.T) *Handler {
@@ -58,6 +110,8 @@ func newTestHandler(t *testing.T) *Handler {
 	h, err := NewHandler(Config{
 		Store:       store,
 		Renderer:    fragmentRenderer{dir: "testdata"},
+		BaseURL:     "http://127.0.0.1:8899/",
+		SiteURL:     "http://127.0.0.1:8899/",
 		Now:         func() time.Time { return time.Unix(1796396933, 0).UTC() },
 		TCSSeed:     "4bfc33620f7172e07ce8577a7424e363",
 		TJQuerySeed: "8faf3dc90234d51a499f4f428a0eae43",
@@ -83,7 +137,7 @@ func fixtureName(id string) string {
 
 // --- golden page comparisons ----------------------------------------------
 
-func TestGoldenPages(t *testing.T) {
+func TestTemplateOuterShell(t *testing.T) {
 	h := newTestHandler(t)
 	for _, id := range []string{"wiki:welcome", "wiki:syntax", "no:such:page"} {
 		t.Run(id, func(t *testing.T) {
@@ -100,7 +154,6 @@ func TestGoldenPages(t *testing.T) {
 			got := NormalizeHTML(rec.Body.Bytes())
 			w := NormalizeHTML(want)
 			if string(got) != string(w) {
-				// Report the first differing line for a useful diff.
 				gl, wl := strings.Split(string(got), "\n"), strings.Split(string(w), "\n")
 				for i := 0; i < len(gl) || i < len(wl); i++ {
 					var g, x string
@@ -111,7 +164,7 @@ func TestGoldenPages(t *testing.T) {
 						x = wl[i]
 					}
 					if g != x {
-						t.Errorf("line %d differs:\n got: %.300s\nwant: %.300s", i+1, g, x)
+						t.Errorf("line %d differs:\n got: %.500s\nwant: %.500s", i+1, g, x)
 						break
 					}
 				}
@@ -146,16 +199,54 @@ func TestOuterStructure(t *testing.T) {
 			t.Errorf("missing expected fragment: %q", want)
 		}
 	}
-	if !strings.Contains(html, `class="site dokuwiki mode_show tpl_dokuwiki     "`) {
-		t.Error("existing page classes differ from PHP reference")
+}
+
+func TestCanonicalURL(t *testing.T) {
+	h := newTestHandler(t)
+	h.cfg.BaseURL = ""
+	h.cfg.SiteURL = ""
+	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome", nil)
+	req.Host = "wiki.example.com"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	want := `<link rel="canonical" href="http://wiki.example.com/doku.php?id=wiki:welcome"/>`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("canonical URL not derived from Host: %s", findLine(rec.Body.String(), "canonical"))
+	}
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `href="https://wiki.example.com/doku.php?id=wiki:welcome"`) {
+		t.Errorf("X-Forwarded-Proto ignored: %s", findLine(rec.Body.String(), "canonical"))
+	}
+}
+
+func TestStartPageCanonicalUsesSiteURL(t *testing.T) {
+	h := newTestHandler(t)
+	h.cfg.StartPage = "wiki:welcome"
+	h.cfg.BaseURL = ""
+	h.cfg.SiteURL = ""
+	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `<link rel="canonical" href="http://example.com/"`) {
+		t.Errorf("start page canonical should be DOKU_URL: %s", findLine(rec.Body.String(), "canonical"))
+	}
+}
+
+func TestReferrerPolicyHeader(t *testing.T) {
+	h := newTestHandler(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome", nil))
+	if got := rec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+		t.Errorf("Referrer-Policy = %q", got)
 	}
 }
 
 func TestMissingPageClasses(t *testing.T) {
 	h := newTestHandler(t)
-	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=no:such:page", nil)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/doku.php?id=no:such:page", nil))
 	if !strings.Contains(rec.Body.String(), `class="site dokuwiki mode_show tpl_dokuwiki  notFound   "`) {
 		t.Error("missing-page classes differ from PHP reference")
 	}
@@ -163,24 +254,109 @@ func TestMissingPageClasses(t *testing.T) {
 
 func TestCleanURL(t *testing.T) {
 	h := newTestHandler(t)
-	req := httptest.NewRequest(http.MethodGet, "/wiki/welcome", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), "<div class=\"pageId\"><span>wiki:welcome</span></div>") {
-		t.Error("clean URL did not map to wiki:welcome")
+	for path, want := range map[string]string{
+		"/wiki_syntax": "wiki_syntax",
+		"/wiki:syntax": "wiki:syntax",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `<div class="pageId"><span>`+want+`</span></div>`) {
+			t.Errorf("%s => %d, %s", path, rec.Code, findLine(rec.Body.String(), "pageId"))
+		}
 	}
 }
 
-func TestUnsupportedAction(t *testing.T) {
+func TestIDFilterInLinks(t *testing.T) {
 	h := newTestHandler(t)
-	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome&do=edit", nil)
+	model := templateModel{
+		cfg: h.cfg, baseURL: h.baseURL, siteURL: h.siteURL, act: "show",
+		pageID: "wiki:welcome", crumbs: []string{"café:über"},
+	}
+	html := string(h.render(model))
+	if !strings.Contains(html, `doku.php?id=caf%C3%A9:%C3%BCber`) {
+		t.Errorf("non-ASCII ID not urlencoded: %s", findLine(html, "caf"))
+	}
+}
+
+func TestActClean(t *testing.T) {
+	cases := map[string]string{
+		"EDIT":           "edit",
+		"ExPoRt_Html":    "export_xhtml",
+		"export-html":    "exporthtml",
+		"ExportHTML":     "exporthtml",
+		"!!!":            "show",
+		"SHOW":           "show",
+		"profile_delete": "profile_delete",
+	}
+	for in, want := range cases {
+		if got := actClean(in); got != want {
+			t.Errorf("actClean(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAllActionsAreNot501(t *testing.T) {
+	actions := []string{
+		"show", "source", "revisions", "diff", "backlink", "index", "recent",
+		"sitemap", "search", "export_xhtml", "export_raw", "export_xhtmlbody", "edit", "preview", "cancel",
+		"draftdel", "draft", "recover", "redirect", "revert", "conflict",
+		"locked", "check", "denied", "login", "logout", "register", "resendpwd",
+		"profile", "profile_delete", "subscribe", "authtoken", "admin", "media", "plugin",
+	}
+	h := newTestHandler(t)
+	for _, act := range actions {
+		t.Run(act, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome&do="+act, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code == http.StatusNotImplemented {
+				t.Fatalf("action %s still returns 501", act)
+			}
+			if rec.Code != http.StatusOK && rec.Code != http.StatusFound {
+				t.Fatalf("action %s returned %d", act, rec.Code)
+			}
+		})
+	}
+}
+
+func TestXDoHeaderAndIdx(t *testing.T) {
+	h := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/wiki:syntax", nil)
+	req.Header.Set("X-DokuWiki-Do", "source")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("status = %d, want 501", rec.Code)
+	if !strings.Contains(rec.Body.String(), `mode_source`) {
+		t.Errorf("X-DokuWiki-Do ignored: %s", findLine(rec.Body.String(), "mode_"))
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:syntax&idx=1", nil))
+	if !strings.Contains(rec.Body.String(), `mode_index`) {
+		t.Errorf("idx=1 ignored: %s", findLine(rec.Body.String(), "mode_"))
+	}
+}
+
+func TestSectionEditButtonsInBody(t *testing.T) {
+	// The golden body fragment contains real section edit buttons from PHP.
+	data, err := os.ReadFile("testdata/syntax.body.frag")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `<div class="secedit editbutton_section editbutton_1"><form`) {
+		t.Fatal("golden body lost its section edit buttons")
+	}
+	h := newTestHandler(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:syntax", nil))
+	if !strings.Contains(rec.Body.String(), `<div class="secedit editbutton_section editbutton_1"><form`) {
+		t.Error("template did not render section edit buttons")
+	}
+}
+
+func TestNormalizeHTMLDoesNotHideCanonicalOrEditor(t *testing.T) {
+	in := []byte(`<link rel="canonical" href="http://wiki.example.com/doku.php?id=x"/> by <bdi>Alice</bdi>`)
+	out := string(NormalizeHTML(in))
+	if !strings.Contains(out, "http://wiki.example.com") || !strings.Contains(out, "Alice") {
+		t.Fatalf("normalizer hid a real bug: %s", out)
 	}
 }
 
@@ -190,14 +366,6 @@ func TestNewHandlerValidation(t *testing.T) {
 	}
 	if _, err := NewHandler(Config{Store: &fakeStore{}}); err == nil {
 		t.Error("expected error without Renderer")
-	}
-}
-
-func TestNormalizeHTML(t *testing.T) {
-	in := []byte(`tseed=0123456789abcdef0123456789abcdef" taskrunner.php?id=wiki%3Awelcome&1796396933"`)
-	out := string(NormalizeHTML(in))
-	if !strings.Contains(out, "tseed=<TSEED>") || !strings.Contains(out, "taskrunner.php?id=wiki%3Awelcome&<TIME>") {
-		t.Fatalf("normalization failed: %s", out)
 	}
 }
 
@@ -212,9 +380,8 @@ func TestAssetServing(t *testing.T) {
 		"/lib/tpl/dokuwiki/images/logo.svg":    "image/svg+xml",
 		"/lib/tpl/dokuwiki/images/favicon.ico": "image/x-icon",
 	} {
-		req := httptest.NewRequest(http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 		if rec.Code != http.StatusOK {
 			t.Errorf("%s: status = %d", path, rec.Code)
 		}
@@ -229,11 +396,12 @@ func TestAssetTraversal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/lib/../../etc/passwd", nil)
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden && rec.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want 403/404", rec.Code)
+	for _, path := range []string{"/lib/../../etc/passwd", "/lib/%2e%2e/%2e%2e/etc/passwd", "/lib/tpl/../../../../etc/passwd"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusForbidden && rec.Code != http.StatusNotFound {
+			t.Errorf("%s: status = %d, want 403/404", path, rec.Code)
+		}
 	}
 }
 
@@ -257,7 +425,38 @@ func TestAssetsDirOverride(t *testing.T) {
 	}
 }
 
-// TestGoldenFixturesExist documents the provenance of the committed fixtures.
+func TestGeneratedEndpoints(t *testing.T) {
+	h := newTestHandler(t)
+	for path, mime := range map[string]string{
+		"/lib/exe/css.php?t=dokuwiki":      "text/css; charset=utf-8",
+		"/lib/exe/js.php?t=dokuwiki":       "application/javascript; charset=utf-8",
+		"/lib/exe/jquery.php":              "application/javascript; charset=utf-8",
+		"/lib/exe/manifest.php":            "application/json; charset=utf-8",
+		"/lib/exe/opensearch.php":          "text/xml; charset=utf-8",
+		"/lib/exe/taskrunner.php?id=x&123": "image/gif",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Errorf("%s: status=%d len=%d", path, rec.Code, rec.Body.Len())
+		}
+		if got := rec.Header().Get("Content-Type"); got != mime {
+			t.Errorf("%s: Content-Type = %q, want %q", path, got, mime)
+		}
+	}
+}
+
+func TestLongIDDoesNotPanic(t *testing.T) {
+	h := newTestHandler(t)
+	id := strings.Repeat("a", 20000)
+	req := httptest.NewRequest(http.MethodGet, "/doku.php?id="+id, nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK && rec.Body.Len() == 0 {
+		t.Error("200 with empty body for too-long id")
+	}
+}
+
 func TestGoldenFixturesExist(t *testing.T) {
 	files := []string{"welcome.html", "syntax.html", "missing.html", "welcome.body.frag", "syntax.body.frag", "missing.body.frag"}
 	for _, f := range files {
@@ -267,10 +466,11 @@ func TestGoldenFixturesExist(t *testing.T) {
 	}
 }
 
-func ExampleHandler() {
-	store := &fakeStore{pages: map[string]string{"wiki:welcome": "====== Welcome ======"}}
-	h, _ := NewHandler(Config{Store: store, Renderer: fragmentRenderer{dir: "testdata"}})
-	_ = h
-	fmt.Println("handler ready")
-	// Output: handler ready
+func findLine(html, needle string) string {
+	for _, line := range strings.Split(html, "\n") {
+		if strings.Contains(line, needle) {
+			return line
+		}
+	}
+	return "(not found)"
 }

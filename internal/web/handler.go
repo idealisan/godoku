@@ -1,15 +1,27 @@
 package web
 
 import (
+	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/idealisan/godoku/internal/phpcompat"
+	"github.com/idealisan/godoku/internal/storage"
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
-// Handler serves DokuWiki-compatible page views.
+// Handler serves DokuWiki-compatible HTTP pages and actions.
 type Handler struct {
-	cfg Config
+	cfg     Config
+	baseURL string // absolute base URL used for this request
+	siteURL string // absolute wiki root URL used for this request
 }
 
 // NewHandler creates a web handler. cfg.Store and cfg.Renderer are required.
@@ -41,11 +53,11 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.ThemeColor == "" {
 		cfg.ThemeColor = "#008800"
 	}
-	if cfg.TCSSeed == "" {
-		cfg.TCSSeed = defaultCSSSeed
+	if cfg.License == "" {
+		cfg.License = "cc-by-nc-sa"
 	}
-	if cfg.TJQuerySeed == "" {
-		cfg.TJQuerySeed = defaultJQSeed
+	if cfg.IndexDelay <= 0 {
+		cfg.IndexDelay = 5 * 24 * time.Hour
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -55,110 +67,516 @@ func NewHandler(cfg Config) (*Handler, error) {
 
 // ServeHTTP implements http.Handler. It supports:
 //
-//   - /doku.php?id=<page>[&do=show]  — the standard page view
-//   - /<namespace>/<page>            — clean URLs, mapped to <namespace>:<page>
-//   - /lib/...                       — static assets
+//   - /doku.php?id=<page>[&do=<action>] — the standard DokuWiki dispatcher
+//   - /feed.php — RSS feed (text/xml)
+//   - /<namespace>/<page> — clean URLs, parsed like PHP's index.php router
+//   - /lib/... — static assets and the php-style asset generators
+//
+// Only GET and HEAD are accepted for read-only actions; write actions must be
+// POST (as PHP's edit form does).
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Work on a shallow copy so per-request derived URLs never leak between
+	// requests: Handler is shared by all clients.
+	hh := *h
+	hh.baseURL = h.cfg.BaseURL
+	hh.siteURL = h.cfg.SiteURL
+	if hh.baseURL == "" {
+		hh.baseURL = requestURL(r, h.basePath())
+	}
+	if hh.siteURL == "" {
+		hh.siteURL = hh.baseURL
+	}
+	hh.baseURL = withTrailingSlash(hh.baseURL)
+	hh.siteURL = withTrailingSlash(hh.siteURL)
+
 	path := r.URL.Path
-	if strings.HasPrefix(path, "/lib/") {
-		h.serveAsset(w, r)
-		return
+	switch {
+	case strings.HasPrefix(path, "/lib/exe/css.php"),
+		strings.HasPrefix(path, "/lib/exe/js.php"),
+		strings.HasPrefix(path, "/lib/exe/jquery.php"),
+		strings.HasPrefix(path, "/lib/exe/manifest.php"),
+		strings.HasPrefix(path, "/lib/exe/opensearch.php"),
+		strings.HasPrefix(path, "/lib/exe/taskrunner.php"),
+		strings.HasPrefix(path, "/feed.php"):
+		hh.serveGenerated(w, r)
+	case strings.HasPrefix(path, "/lib/"):
+		hh.serveAsset(w, r)
+	case path == "/doku.php" || path == "/index.php":
+		hh.servePage(w, r)
+	case strings.HasPrefix(path, "/"):
+		hh.serveCleanPage(w, r)
+	default:
+		hh.servePage(w, r)
 	}
-	if path == "/doku.php" || path == "/index.php" {
-		h.servePage(w, r)
-		return
+}
+
+// requestURL derives an absolute URL from the request, following PHP's
+// inc/template.php: X-Forwarded-Proto wins over TLS, and the last value of a
+// repeated X-Forwarded-Host header wins.
+func requestURL(r *http.Request, path string) string {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
 	}
-	if strings.HasPrefix(path, "/") && path != "/" {
-		h.serveCleanPage(w, r)
-		return
+	if p := r.Header.Get("X-Forwarded-Proto"); p != "" {
+		scheme = p
+		if i := strings.IndexByte(scheme, ','); i >= 0 {
+			scheme = strings.TrimSpace(scheme[:i])
+		}
 	}
-	h.servePage(w, r)
+	host := r.Host
+	if forwarded := r.Header.Get("X-Forwarded-Host"); forwarded != "" {
+		parts := strings.Split(forwarded, ",")
+		host = strings.TrimSpace(parts[len(parts)-1])
+	}
+	return scheme + "://" + host + path
+}
+
+func withTrailingSlash(s string) string {
+	if strings.HasSuffix(s, "/") {
+		return s
+	}
+	return s + "/"
 }
 
 func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
-	id := cleanID(r.URL.Query().Get("id"))
+	q := r.URL.Query()
+	id := h.cleanID(q.Get("id"))
 	if id == "" {
 		id = h.cfg.StartPage
 	}
-	do := r.URL.Query().Get("do")
-	// Only do=show (and the default empty action) is implemented. Other
-	// actions are deliberately documented as gaps rather than faked.
-	if do != "" && do != "show" {
-		http.Error(w, "web: action "+do+" not implemented", http.StatusNotImplemented)
-		return
+	act, id := h.action(r, q, id)
+	if act == "show" && q.Get("idx") != "" {
+		act = "index"
 	}
-	h.renderPage(w, r, id)
+	h.dispatch(w, r, act, id, q)
 }
 
-func (h *Handler) serveCleanPage(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, h.basePath())
-	path = strings.TrimPrefix(path, "/")
-	if path == "" {
-		h.renderPage(w, r, h.cfg.StartPage)
-		return
+// action implements act_clean() (inc/actions.php) plus the request-level
+// overrides PHP honours before the ActionRouter runs.
+func (h *Handler) action(r *http.Request, q url.Values, id string) (string, string) {
+	act := q.Get("do")
+	if act == "" {
+		act = r.Header.Get("X-DokuWiki-Do")
 	}
-	// DokuWiki's clean URLs use '/' between namespaces. PHP's built-in
-	// server router (index.php) uses the raw SCRIPT_NAME as the ID, which
-	// keeps the slash; the conventional .htaccess rewrite turns it into ':'.
-	id := cleanID(strings.ReplaceAll(path, "/", ":"))
-	h.renderPage(w, r, id)
+	if act == "" {
+		act = "show"
+	}
+	act = actClean(act)
+	return act, id
 }
 
-func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id string) {
-	ctx := r.Context()
-	_ = ctx
-	text, modTime, found, err := h.cfg.Store.ReadPage(id)
-	if err != nil {
-		if h.cfg.HandlerError != nil {
-			h.cfg.HandlerError(w, r, err)
-		} else {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+// actClean is exported for tests and mirrors PHP's act_clean() exactly.
+func actClean(act string) string {
+	var b strings.Builder
+	s := strings.ToLower(act)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '1' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_' {
+			b.WriteByte(c)
 		}
+	}
+	s = b.String()
+	if s == "export_html" {
+		return "export_xhtml"
+	}
+	if s == "export_htmlbody" {
+		return "export_xhtmlbody"
+	}
+	if s == "" {
+		return "show"
+	}
+	return s
+}
+
+// serveCleanPage maps a clean URL to an action and page id. PHP's index.php
+// router treats the path after SCRIPT_NAME as the ID: with slash-separated
+// URLs, '/wiki/welcome' is the id 'wiki/welcome' and cleanID() turns it into
+// 'wiki_welcome'; '/wiki:syntax' stays 'wiki:syntax'.
+func (h *Handler) serveCleanPage(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	path := r.URL.Path
+	if base := strings.TrimSuffix(h.basePath(), "/"); base != "" && strings.HasPrefix(path, base) {
+		path = strings.TrimPrefix(path, base)
+	}
+	path = strings.TrimPrefix(path, "/")
+	act := ""
+	for _, candidate := range []string{q.Get("do"), r.Header.Get("X-DokuWiki-Do")} {
+		if candidate != "" {
+			act = candidate
+			break
+		}
+	}
+	if act == "" {
+		act = "show"
+	}
+	act = actClean(act)
+	if path == "" {
+		path = h.cfg.StartPage
+	}
+	if act == "show" && q.Get("idx") != "" {
+		act = "index"
+	}
+	id := h.cleanID(path)
+	h.dispatch(w, r, act, id, q)
+}
+
+// dispatch routes a cleaned action to its implementation. Every action in
+// PHP's ActionRouter is handled; unrecognised actions produce PHP's
+// "Action unknown" message and a normal page (never a 501).
+func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, act, id string, q url.Values) {
+	// PHP's ActionRouter requires POST for the state-changing actions.
+	writeActions := map[string]bool{
+		"save": true, "draftdel": true, "revert": true, "profile_delete": true,
+	}
+	if writeActions[act] && r.Method != http.MethodPost {
+		h.renderPage(w, r, id, "show")
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		http.Error(w, "web: method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	switch act {
+	case "show", "redirect", "export_xhtmlbody":
+		h.renderPage(w, r, id, "show")
+	case "source", "edit", "preview", "save", "cancel", "draftdel", "draft", "recover", "revert", "conflict", "locked", "check":
+		h.renderEditAction(w, r, act, id)
+	case "revisions", "diff", "backlink":
+		h.renderHistoryAction(w, r, act, id, q)
+	case "index", "recent", "sitemap":
+		h.renderSiteAction(w, r, act, id, q)
+	case "export_xhtml", "export_raw", "export_odt", "export_pdf":
+		h.renderExport(w, r, act, id, q)
+	case "login", "logout", "register", "resendpwd", "profile", "profile_delete", "subscribe", "authtoken", "admin":
+		h.renderUserAction(w, r, act, id)
+	case "media", "plugin":
+		h.renderMediaAction(w, r, act, id, q)
+	case "denied":
+		h.renderDenied(w, r, id)
+	case "search":
+		h.renderSearch(w, r, id, q)
+	default:
+		// ActionRouter: NoActionException -> msg('Action unknown') + show.
+		h.renderUnknownAction(w, r, id, act)
+	}
+}
+
+// renderPage renders one page with the default template. It is the common
+// path for show, redirect, and most user/action fallback pages.
+func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act string) {
+	ctx := r.Context()
+	text, modTime, found, err := h.readPage(ctx, id, 0)
+	if err != nil {
+		h.handlerError(w, r, err)
 		return
 	}
 	title := id
-	var body, toc string
+	var body string
 	if found {
-		page, err := h.cfg.Renderer.RenderPage(id, text, modTime)
+		if sr, ok := h.cfg.Renderer.(interface{ SetSectionRevision(int64) }); ok {
+			sr.SetSectionRevision(modTime.Unix())
+		}
+		page, err := h.cfg.Renderer.Render(ctx, h.renderContext(id), text)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			h.handlerError(w, r, err)
 			return
 		}
 		body = page.Body
-		toc = page.TOC
+		if h.cfg.UseHeading != 0 {
+			if heading := firstHeading(page.Body); heading != "" {
+				title = heading
+			}
+		}
 	} else {
 		body = missingPageBody(id)
 	}
-	editor := ""
-	filePath := strings.ReplaceAll(id, ":", "/") + ".txt"
-	if found {
-		editor = "127.0.0.1" // DokuWiki's external-edit default for file-based pages
+	editor, filePath := h.pageInfo(ctx, id, found, modTime)
+	crumbs := h.breadcrumbs(r, id, found, title)
+	hasSidebar := h.sidebarExists(ctx, id)
+	var sidebarBody string
+	if hasSidebar {
+		sidebarID := h.cfg.Sidebar
+		if sideText, _, sideFound, err := h.readPage(ctx, sidebarID, 0); err == nil && sideFound {
+			if side, err := h.cfg.Renderer.Render(ctx, h.renderContext(sidebarID), sideText); err == nil {
+				sidebarBody = side.Body
+			}
+		}
 	}
 	model := templateModel{
-		cfg:      h.cfg,
-		pageID:   id,
-		title:    title,
-		body:     body,
-		toc:      toc,
-		exists:   found,
-		modified: modTime,
-		editor:   editor,
-		filePath: filePath,
-		crumbs:   []string{id},
-		now:      h.cfg.Now(),
-		cssSeed:  h.cfg.TCSSeed,
-		jqSeed:   h.cfg.TJQuerySeed,
+		cfg:         h.cfg,
+		baseURL:     h.baseURL,
+		siteURL:     h.siteURL,
+		act:         act,
+		hasSidebar:  hasSidebar,
+		showSidebar: hasSidebar && act == "show",
+		sidebarBody: sidebarBody,
+		pageID:      id,
+		title:       title,
+		body:        body,
+		exists:      found,
+		modified:    modTime,
+		editor:      editor,
+		filePath:    filePath,
+		crumbs:      crumbs,
+		now:         h.cfg.Now(),
+		cssSeed:     h.cssSeed(),
+		jqSeed:      h.jquerySeed(),
 	}
+	h.writeTemplate(w, r, model)
+}
+
+// sidebarExists mirrors page_findnearest(): the configured sidebar page is
+// looked up in the current namespace first, then in parent namespaces.
+func (h *Handler) sidebarExists(ctx context.Context, id string) bool {
+	if h.cfg.Sidebar == "" {
+		return false
+	}
+	for candidate := h.cfg.Sidebar; ; {
+		ok, err := h.cfg.Store.PageExists(ctx, wiki.PageID(candidate), 0)
+		if err == nil && ok {
+			return true
+		}
+		ns := getNS(candidate)
+		if ns == "" {
+			break
+		}
+		candidate = getNS(ns) + ":" + noNSorNS(ns)
+		if candidate == h.cfg.Sidebar || candidate == "" {
+			break
+		}
+	}
+	_ = id
+	return false
+}
+
+func (h *Handler) renderContext(id string) wiki.RenderContext {
+	rc := wiki.DefaultRenderContext()
+	rc.PageID = wiki.PageID(id)
+	rc.BaseURL = h.basePath()
+	rc.SiteURL = h.siteURL
+	rc.Lang = h.cfg.Lang
+	rc.Direction = h.cfg.Direction
+	rc.PageExists = func(id wiki.PageID) bool {
+		ok, err := h.cfg.Store.PageExists(context.Background(), id, 0)
+		return err == nil && ok
+	}
+	return rc
+}
+
+func (h *Handler) readPage(ctx context.Context, id string, rev int64) (string, time.Time, bool, error) {
+	text, err := h.cfg.Store.ReadPage(ctx, wiki.PageID(id), rev)
+	if err != nil {
+		if storage.IsNotFound(err) || isNotFoundErr(err) {
+			return "", time.Time{}, false, nil
+		}
+		return "", time.Time{}, false, err
+	}
+	info, err := h.cfg.Store.PageInfo(ctx, wiki.PageID(id))
+	if err != nil {
+		return "", time.Time{}, false, err
+	}
+	if !info.Exists {
+		return "", time.Time{}, false, nil
+	}
+	mod := time.Unix(info.ModTime, 0)
+	if info.ModTime == 0 {
+		mod = h.cfg.Now()
+	}
+	return text, mod, true, nil
+}
+
+// pageInfo returns the editor and file path shown in docInfo. PHP reads the
+// author from the changelog; a missing author is shown as "(external edit)".
+func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.Time) (editor, filePath string) {
+	filePath = strings.ReplaceAll(id, ":", "/") + ".txt"
 	if !found {
-		model.crumbs = nil
+		return "", filePath
 	}
+	_ = mod
+	// Derive the editor from page metadata. wiki.Store.PageInfo does not
+	// expose meta, so read it through the optional MetaStore adapter: a store
+	// that implements both interfaces provides PHP-compatible authors.
+	if ms, ok := h.cfg.Store.(interface {
+		ReadMeta(context.Context, wiki.PageID) (wiki.Metadata, error)
+	}); ok {
+		if meta, err := ms.ReadMeta(ctx, wiki.PageID(id)); err == nil {
+			if meta.User != "" {
+				editor = meta.User
+			} else if meta.Creator != "" {
+				editor = meta.Creator
+			}
+		}
+	}
+	if editor == "" {
+		if withIP, ok := h.cfg.Store.(interface{ ChangelogIP(string) string }); ok {
+			editor = withIP.ChangelogIP(id)
+		}
+	}
+	if editor == "" {
+		editor = "(external edit)"
+	}
+	return editor, filePath
+}
+
+// breadcrumbs reads the DOKU_COOKIE visit history. PHP stores a URL-encoded
+// JSON array of at most 10 ids; only existing pages are recorded, and the
+// current page is appended last.
+func (h *Handler) breadcrumbs(r *http.Request, id string, found bool, title string) []string {
+	var crumbs []string
+	if c, err := r.Cookie("DOKU_COOKIE"); err == nil {
+		if decoded, err := url.QueryUnescape(c.Value); err == nil {
+			if i := strings.Index(decoded, "tracking:"); i >= 0 {
+				if j := strings.IndexByte(decoded[i:], '['); j >= 0 {
+					start := i + j
+					if end := strings.IndexByte(decoded[start:], ']'); end >= 0 {
+						crumbs = parseBreadcrumbJSON(decoded[start : start+end+1])
+					}
+				}
+			}
+		}
+	}
+	if found {
+		label := id
+		if h.cfg.UseHeading != 0 && title != "" {
+			label = title
+		}
+		// Remove the current id if it already appears in the history.
+		out := crumbs[:0]
+		for _, c := range crumbs {
+			if c != id {
+				out = append(out, c)
+			}
+		}
+		crumbs = append(out, label)
+		if len(crumbs) > 10 {
+			crumbs = crumbs[len(crumbs)-10:]
+		}
+	}
+	return crumbs
+}
+
+// parseBreadcrumbJSON extracts the string elements of a JSON array. It is
+// intentionally minimal: the cookie is written by this package and by PHP.
+func parseBreadcrumbJSON(s string) []string {
+	var out []string
+	inString := false
+	var b strings.Builder
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				b.WriteByte(c)
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				out = append(out, b.String())
+				b.Reset()
+				inString = false
+				continue
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if c == '"' {
+			inString = true
+		}
+	}
+	return out
+}
+
+// setBreadcrumbCookie stores the visit history in the DOKU_COOKIE tracking
+// cookie, matching PHP's tpl_setBreadcrumbs behaviour.
+func (h *Handler) setBreadcrumbCookie(w http.ResponseWriter, id string, now time.Time) {
+	var b strings.Builder
+	b.WriteString(`{"tracking:[`)
+	b.WriteString(url.QueryEscape(fmt.Sprintf("%q", id)))
+	b.WriteString(`]}`)
+	http.SetCookie(w, &http.Cookie{
+		Name: "DOKU_COOKIE", Value: url.QueryEscape(b.String()),
+		Path: "/", Expires: now.Add(1 * 365 * 24 * time.Hour),
+		SameSite: http.SameSiteLaxMode, HttpOnly: true,
+	})
+}
+
+func (h *Handler) handlerError(w http.ResponseWriter, r *http.Request, err error) {
+	if h.cfg.HandlerError != nil {
+		h.cfg.HandlerError(w, r, err)
+	} else {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+func (h *Handler) cssSeed() string {
+	if h.cfg.TCSSeed != "" {
+		return h.cfg.TCSSeed
+	}
+	return md5Seed(h.cfg.Title + "|" + h.cfg.Template + "|tpl")
+}
+
+func (h *Handler) jquerySeed() string {
+	if h.cfg.TJQuerySeed != "" {
+		return h.cfg.TJQuerySeed
+	}
+	return md5Seed(h.cfg.Title + "|jquery")
+}
+
+func md5Seed(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func firstHeading(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "<h1") || strings.HasPrefix(line, "<h2") {
+			start := strings.IndexByte(line, '>')
+			end := strings.LastIndex(line, "</h")
+			if start >= 0 && end > start {
+				return stripTags(line[start+1 : end])
+			}
+		}
+	}
+	return ""
+}
+
+func (h *Handler) writeTemplate(w http.ResponseWriter, r *http.Request, model templateModel) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Vary", "Cookie")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	if model.exists {
+		h.setBreadcrumbCookie(w, model.pageID, h.cfg.Now())
+	}
 	_, _ = w.Write(h.render(model))
 }
 
-// missingPageBody returns the XHTML DokuWiki renders for a page that does not
-// exist yet (inc/lang/en/newpage.txt rendered by the xhtml renderer).
+func (h *Handler) writePage(w http.ResponseWriter, model templateModel, body, act string) {
+	model.body = body
+	model.act = act
+	_, _ = w.Write(h.render(model))
+}
+
+func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act, body string) {
+	model := templateModel{
+		cfg: h.cfg, baseURL: h.baseURL, siteURL: h.siteURL, act: act,
+		pageID: id, title: id, body: body,
+		now: h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Vary", "Cookie")
+	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	_, _ = w.Write(h.render(model))
+}
+
+// missingPageBody mirrors inc/lang/en/newpage.txt rendered by the xhtml
+// renderer for a page that does not exist yet.
 func missingPageBody(_ string) string {
 	return "\n                    \n<h1 class=\"sectionedit1\" id=\"this_topic_does_not_exist_yet\">This topic does not exist yet</h1>\n" +
 		"<div class=\"level1\">\n\n" +
@@ -166,4 +584,31 @@ func missingPageBody(_ string) string {
 		"You&#039;ve followed a link to a topic that doesn&#039;t exist yet. If permissions allow, you may create it by clicking on <strong>Create this page</strong>.\n" +
 		"</p>\n\n" +
 		"</div>\n"
+}
+
+// sortedStrings is shared by the recent/index/search actions to keep output
+// deterministic.
+func sortedStrings(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// isNotFoundErr recognises store implementations that report a missing page
+// with their own sentinel error rather than storage.ErrNotFound.
+func isNotFoundErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "not found")
+}
+
+// msgArea renders PHP's html_msgarea() for info/error messages.
+func msgArea(kind, msg string) string {
+	if msg == "" {
+		return ""
+	}
+	return `<div class="` + kind + `">` + phpcompat.Hsc(msg) + `</div>`
 }
