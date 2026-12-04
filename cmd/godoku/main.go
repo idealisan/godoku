@@ -8,7 +8,7 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/idealisan/godoku/internal/adapters"
+	"github.com/idealisan/godoku/internal/server"
 	"github.com/idealisan/godoku/internal/site"
 )
 
@@ -51,7 +51,7 @@ func main() {
 		log.Fatalf("load users: %v", err)
 	}
 
-	srv, err := adapters.NewServer(cfg)
+	srv, err := server.NewServer(cfg)
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}

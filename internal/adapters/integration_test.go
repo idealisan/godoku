@@ -1,4 +1,4 @@
-package adapters
+package adapters_test
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/idealisan/godoku/internal/auth"
+	"github.com/idealisan/godoku/internal/server"
 	"github.com/idealisan/godoku/internal/site"
 	"github.com/idealisan/godoku/internal/wiki"
 )
@@ -36,8 +37,9 @@ func testConfig(t *testing.T) site.Config {
 	t.Helper()
 	cfg := site.Default()
 	cfg.DataDir = referenceDataDir(t)
-	cfg.StartPage = "wiki:welcome"
+	cfg.StartPage = "start" // PHP golden was generated with the default start page
 	cfg.SiteURL = "http://127.0.0.1:8899/"
+	cfg.UseSlash = true // clean URLs map /wiki/welcome to wiki:welcome
 	cfg.AssetsDir = filepath.Join("..", "web", "testdata", "assets")
 	cfg.Now = func() time.Time { return time.Unix(1796396933, 0).UTC() }
 	cfg.TCSSeed = "4bfc33620f7172e07ce8577a7424e363"
@@ -47,16 +49,16 @@ func testConfig(t *testing.T) site.Config {
 	return cfg
 }
 
-func serve(t *testing.T, cfg site.Config) *Server {
+func serve(t *testing.T, cfg site.Config) *server.Server {
 	t.Helper()
-	srv, err := NewServer(cfg)
+	srv, err := server.NewServer(cfg)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 	return srv
 }
 
-func get(t *testing.T, srv *Server, target string) *httptest.ResponseRecorder {
+func get(t *testing.T, srv *server.Server, target string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, target, nil)
 	req.Host = "127.0.0.1:8899"
@@ -68,7 +70,7 @@ func get(t *testing.T, srv *Server, target string) *httptest.ResponseRecorder {
 	return rec
 }
 
-func postXML(t *testing.T, srv *Server, xml string) *httptest.ResponseRecorder {
+func postXML(t *testing.T, srv *server.Server, xml string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php", strings.NewReader(xml))
 	req.Header.Set("Content-Type", "text/xml")
@@ -80,7 +82,7 @@ func postXML(t *testing.T, srv *Server, xml string) *httptest.ResponseRecorder {
 	return rec
 }
 
-func postJSON(t *testing.T, srv *Server, body string) *httptest.ResponseRecorder {
+func postJSON(t *testing.T, srv *server.Server, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/lib/exe/jsonrpc.php", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -179,7 +181,7 @@ func TestEndToEndPutPageUpdatesStore(t *testing.T) {
 
 	const id = "wiki:integration_put"
 	const text = "==== integration ====\nwritten by end-to-end test\n"
-	xml := `<?xml version="1.0"?><methodCall><methodName>dokuwiki.putPage</methodName><params>` +
+	xml := `<?xml version="1.0"?><methodCall><methodName>wiki.putPage</methodName><params>` +
 		`<param><value><string>` + id + `</string></value></param>` +
 		`<param><value><string>` + text + `</string></value></param>` +
 		`<param><value><struct>` +
@@ -220,6 +222,7 @@ func TestEndToEndPutPageUpdatesStore(t *testing.T) {
 func TestEndToEndAuthChain(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.UseACL = true
+	cfg.Superuser = "admin"
 	cfg.ACLFile = filepath.Join("testdata", "acl.auth.php")
 	srv := serve(t, cfg)
 

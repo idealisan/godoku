@@ -1,9 +1,10 @@
-package adapters
+package server
 
 import (
 	"fmt"
 	"net/http"
 
+	"github.com/idealisan/godoku/internal/adapters"
 	"github.com/idealisan/godoku/internal/api"
 	"github.com/idealisan/godoku/internal/auth"
 	"github.com/idealisan/godoku/internal/parser"
@@ -59,21 +60,21 @@ func NewServer(cfg site.Config) (*Server, error) {
 		return nil, fmt.Errorf("adapters: auth: %w", err)
 	}
 
-	renderer := &ParserRenderer{Site: cfg, Store: store, WithTOC: true}
+	renderer := &adapters.ParserRenderer{Site: cfg, Store: store, WithTOC: true}
 	webHandler, err := web.NewHandler(web.Config{
-		Store:     store,
-		Renderer:  renderer,
-		AssetsDir: cfg.AssetsDir,
-		BasePath:  cfg.BaseURL,
-		BaseURL:   cfg.SiteURL,
-		SiteURL:   cfg.SiteURL,
-		IDConfig:  idCfg,
-		Title:     cfg.Title,
-		Lang:      cfg.Lang,
-		Direction: cfg.Direction,
-		Template:  cfg.Template,
-		StartPage: cfg.StartPage,
-		Tagline:   cfg.Tagline,
+		Store:       store,
+		Renderer:    renderer,
+		AssetsDir:   cfg.AssetsDir,
+		BasePath:    cfg.BaseURL,
+		BaseURL:     cfg.SiteURL,
+		SiteURL:     cfg.SiteURL,
+		IDConfig:    idCfg,
+		Title:       cfg.Title,
+		Lang:        cfg.Lang,
+		Direction:   cfg.Direction,
+		Template:    cfg.Template,
+		StartPage:   cfg.StartPage,
+		Tagline:     cfg.Tagline,
 		Sidebar:     cfg.Sidebar,
 		TCSSeed:     cfg.TCSSeed,
 		TJQuerySeed: cfg.TJQuerySeed,
@@ -136,5 +137,5 @@ func toAuthUsers(users map[string]site.UserInfo) map[string]auth.UserInfo {
 // NewParser creates a parser configured for a single page from SiteConfig.
 // Exposed for tests that render golden fixtures without a full server.
 func NewParser(cfg site.Config, pageID wiki.PageID) *parser.Parser {
-	return parser.New(parserConfig(cfg, cfg.RenderContext(pageID)))
+	return parser.New(adapters.ParserConfig(cfg, cfg.RenderContext(pageID)))
 }
