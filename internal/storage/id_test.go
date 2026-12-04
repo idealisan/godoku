@@ -69,8 +69,8 @@ func TestCleanIDConfig(t *testing.T) {
 		{"separator dash", "pa%ge", IDConfig{SepChar: '-'}, "pa-ge"},
 		{"useslash", "page/page", IDConfig{UseSlash: true}, "page:page"},
 		{"no slash", "page/page", IDConfig{}, "page_page"},
-		{"no deaccent", "pàge", IDConfig{Deaccent: KeepDeaccent}, "pàge"},
-		{"romanize", "PÄGÖ", IDConfig{Deaccent: 2}, "pago"},
+		{"no deaccent", "pàge", IDConfig{Deaccent: 0, DeaccentSet: true}, "pàge"},
+		{"romanize", "PÄGÖ", IDConfig{Deaccent: 2, DeaccentSet: true}, "pago"},
 		{"utf8 filenames", "日本語", IDConfig{FNEncode: "utf-8"}, "日本語"},
 	}
 	for _, tc := range tests {

@@ -28,3 +28,5 @@ func (e *PathError) Unwrap() error { return e.Err }
 func IsNotFound(err error) bool {
 	return errors.Is(err, errNotFound)
 }
+
+var errInvalidEncoding = errors.New("storage: invalid filename encoding")

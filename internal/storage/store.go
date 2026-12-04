@@ -1,18 +1,25 @@
 package storage
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
-	"unicode/utf8"
+	"time"
 
 	"github.com/idealisan/godoku/internal/wiki"
+	"golang.org/x/text/collate"
+	"golang.org/x/text/language"
 )
 
 // Store implements wiki.Store against a DokuWiki data directory.
@@ -22,6 +29,10 @@ type Store struct {
 }
 
 var _ wiki.Store = (*Store)(nil)
+
+// indexerVersion mirrors INDEXER_VERSION in inc/Search/Indexer.php. It is the
+// contents of data/meta/<id>.indexed written after a page is indexed.
+const indexerVersion = "9"
 
 // NewStore creates a Store rooted at dataDir (the directory containing
 // pages/, meta/, attic/ and locks/).
@@ -53,13 +64,35 @@ func (s *Store) pagePath(id wiki.PageID) (string, error) {
 	return ResolvePagePathWithConfig(s.dataDir, string(id), s.cfg)
 }
 
-// ReadPage returns the raw wiki source for id, byte-for-byte.
-func (s *Store) ReadPage(_ context.Context, id wiki.PageID) (string, error) {
+func checkCtx(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("storage: nil context")
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return nil
+	}
+}
+
+// ReadPage returns the raw wiki source for id, byte-for-byte. When rev is
+// non-zero the page is read from data/attic at that revision.
+func (s *Store) ReadPage(ctx context.Context, id wiki.PageID, rev int64) (string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return "", err
+	}
 	path, err := s.pagePath(id)
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(path)
+	if rev != 0 {
+		path, err = s.atticPath(id, rev)
+		if err != nil {
+			return "", err
+		}
+	}
+	data, err := readWikiFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("read page %s: %w", id, errNotFound)
@@ -69,21 +102,176 @@ func (s *Store) ReadPage(_ context.Context, id wiki.PageID) (string, error) {
 	return string(data), nil
 }
 
-// WritePage stores raw wiki source for id. It creates parent directories
-// matching PHP's io_makeFileDir() and sets the file mode to 0644 (fmode).
-func (s *Store) WritePage(_ context.Context, id wiki.PageID, text string) error {
-	path, err := s.pagePath(id)
+// WritePage stores wiki source for id. It mirrors PageFile::saveWikiText():
+// archive the previous revision, append a changelog entry, update the meta
+// file and write the indexer marker, exactly like the PHP original.
+func (s *Store) WritePage(ctx context.Context, id wiki.PageID, text string, edit wiki.PageEdit) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	return s.savePage(ctx, id, text, edit, false)
+}
+
+// DeletePage removes the page and records a delete revision.
+func (s *Store) DeletePage(ctx context.Context, id wiki.PageID, edit wiki.PageEdit) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	return s.savePage(ctx, id, "", edit, true)
+}
+
+func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit wiki.PageEdit, forceDelete bool) error {
+	cleaned := wiki.PageID(CleanIDWithConfig(string(id), s.cfg))
+	if cleaned == "" {
+		return errEmptyID
+	}
+	path, err := s.pagePath(cleaned)
 	if err != nil {
 		return err
 	}
-	return atomicWrite(path, []byte(text), 0o644)
+
+	// Determine change type the way PageFile::saveWikiText() does.
+	exists, err := s.pageExists(cleaned, 0)
+	if err != nil {
+		return err
+	}
+	currentContent := ""
+	currentSize := int64(0)
+	if exists {
+		data, err := os.ReadFile(path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return &PathError{Op: "read", Path: path, Err: err}
+		}
+		currentContent = string(data)
+		currentSize = int64(len(data))
+	}
+	if text == currentContent && !forceDelete {
+		// PHP does nothing when content did not change.
+		return nil
+	}
+
+	timestamp := edit.Timestamp
+	if timestamp == 0 {
+		timestamp = time.Now().Unix()
+	}
+	// PHP guarantees that two changes never share a timestamp.
+	if edit.Timestamp == 0 {
+		if info, err := os.Stat(path); err == nil && info.ModTime().Unix() >= timestamp {
+			timestamp = info.ModTime().Unix() + 1
+		}
+	}
+
+	changeType := "E"
+	switch {
+	case edit.IsRevert:
+		changeType = "R"
+	case forceDelete || strings.TrimSpace(text) == "":
+		changeType = "D"
+	case !exists:
+		changeType = "C"
+	case edit.Minor:
+		changeType = "M"
+	}
+	// Honour explicit flags when callers set them.
+	if edit.IsCreate {
+		changeType = "C"
+	}
+	if edit.IsDelete {
+		changeType = "D"
+	}
+
+	summary := edit.Summary
+	if summary == "" && changeType == "C" {
+		summary = "created - external edit"
+	}
+	if summary == "" && changeType == "D" {
+		summary = "deleted"
+	}
+
+	sizeChange := int64(len(text)) - currentSize
+	if changeType == "D" {
+		sizeChange = -currentSize
+	}
+
+	// --- archive the previous revision (complete file) -------------------
+	if exists {
+		oldRev := int64(0)
+		if info, err := os.Stat(path); err == nil {
+			oldRev = info.ModTime().Unix()
+		}
+		if oldRev != 0 {
+			if err := s.writeAttic(cleaned, oldRev, []byte(currentContent)); err != nil {
+				return err
+			}
+		}
+	}
+
+	// --- write the current page file (or remove it on delete) ------------
+	if changeType == "D" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return &PathError{Op: "remove", Path: path, Err: err}
+		}
+	} else {
+		if err := atomicWrite(path, []byte(text), 0o644); err != nil {
+			return err
+		}
+		// PHP io_saveFile does not chmod existing files; keep 0644 for new
+		// files, including after tests recreate the directory.
+		if err := os.Chmod(path, 0o644); err != nil {
+			return &PathError{Op: "chmod", Path: path, Err: err}
+		}
+		if err := os.Chtimes(path, time.Unix(timestamp, 0), time.Unix(timestamp, 0)); err != nil {
+			return &PathError{Op: "chtimes", Path: path, Err: err}
+		}
+	}
+
+	// --- append local and global changelog lines -------------------------
+	ip := "127.0.0.1"
+	if edit.Target != "" {
+		ip = edit.Target
+	}
+	entry := ChangesEntry{
+		Date: timestamp, IP: ip, Type: changeType, ID: string(cleaned),
+		User: edit.User, Summary: summary, Extra: "", SizeChange: sizeChange,
+	}
+	if err := s.appendChangelog(cleaned, entry); err != nil {
+		return err
+	}
+
+	// --- update metadata -------------------------------------------------
+	if err := s.updatePageMeta(cleaned, entry, changeType, exists, timestamp); err != nil {
+		return err
+	}
+
+	// --- write the indexer marker ----------------------------------------
+	if changeType == "D" {
+		if indexed, err := s.metaPath(cleaned, ".indexed"); err == nil {
+			_ = os.Remove(indexed)
+		}
+		return nil
+	}
+	return s.writeIndexed(cleaned)
 }
 
-// PageExists reports whether a page file exists for id.
-func (s *Store) PageExists(_ context.Context, id wiki.PageID) (bool, error) {
+// PageExists reports whether a page file exists for id. When rev is non-zero
+// it checks the attic instead, skipping deleted revisions like PHP does.
+func (s *Store) PageExists(ctx context.Context, id wiki.PageID, rev int64) (bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return false, err
+	}
+	return s.pageExists(id, rev)
+}
+
+func (s *Store) pageExists(id wiki.PageID, rev int64) (bool, error) {
 	path, err := s.pagePath(id)
 	if err != nil {
 		return false, err
+	}
+	if rev != 0 {
+		path, err = s.atticPath(id, rev)
+		if err != nil {
+			return false, err
+		}
 	}
 	_, err = os.Stat(path)
 	if err == nil {
@@ -95,18 +283,23 @@ func (s *Store) PageExists(_ context.Context, id wiki.PageID) (bool, error) {
 	return false, &PathError{Op: "stat", Path: path, Err: err}
 }
 
-// ListPages returns all page IDs under namespace ("": all pages), sorted.
-func (s *Store) ListPages(_ context.Context, namespace string) ([]wiki.PageID, error) {
+// ListPages returns all page IDs under namespace ("": all pages), sorted
+// with DokuWiki's UTF-8 natural collation (Sort::asortFN).
+func (s *Store) ListPages(ctx context.Context, namespace string) ([]wiki.PageID, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	pagesDir := filepath.Join(s.dataDir, "pages")
+	nsPrefix := ""
 	if namespace != "" {
 		clean := CleanIDWithConfig(namespace, s.cfg)
 		if clean == "" {
 			return nil, errEmptyID
 		}
+		nsPrefix = clean + ":"
 		rel := strings.ReplaceAll(clean, ":", string(filepath.Separator))
 		pagesDir = filepath.Join(pagesDir, rel)
 	}
-	// Check that the namespace directory exists before walking.
 	if _, err := os.Stat(pagesDir); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return []wiki.PageID{}, nil
@@ -115,10 +308,6 @@ func (s *Store) ListPages(_ context.Context, namespace string) ([]wiki.PageID, e
 	}
 
 	var ids []string
-	nsPrefix := ""
-	if namespace != "" {
-		nsPrefix = CleanIDWithConfig(namespace, s.cfg) + ":"
-	}
 	err := filepath.WalkDir(pagesDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -134,13 +323,9 @@ func (s *Store) ListPages(_ context.Context, namespace string) ([]wiki.PageID, e
 			return err
 		}
 		name := strings.TrimSuffix(filepath.ToSlash(rel), ".txt")
-		// Decode URL-encoded file names back to UTF-8 IDs.
 		decoded, err := decodeFNSegment(name, s.cfg.fnEncode())
-		if err != nil {
+		if err != nil || decoded == "" {
 			// Ignore files that are not valid DokuWiki page files.
-			return nil
-		}
-		if decoded == "" {
 			return nil
 		}
 		ids = append(ids, nsPrefix+strings.ReplaceAll(decoded, "/", ":"))
@@ -149,7 +334,7 @@ func (s *Store) ListPages(_ context.Context, namespace string) ([]wiki.PageID, e
 	if err != nil {
 		return nil, &PathError{Op: "list", Path: pagesDir, Err: err}
 	}
-	sort.Strings(ids)
+	SortPageIDs(ids)
 	res := make([]wiki.PageID, len(ids))
 	for i, id := range ids {
 		res[i] = wiki.PageID(id)
@@ -157,22 +342,632 @@ func (s *Store) ListPages(_ context.Context, namespace string) ([]wiki.PageID, e
 	return res, nil
 }
 
-// ReadMeta reads the .meta file for id.
-func (s *Store) ReadMeta(id wiki.PageID) (MetaData, error) {
-	path, err := metaFilePathWithConfig(s.dataDir, string(id), s.cfg)
-	if err != nil {
-		return MetaData{}, err
+// PageInfo returns file-backed metadata in one snapshot.
+func (s *Store) PageInfo(ctx context.Context, id wiki.PageID) (wiki.PageInfo, error) {
+	if err := checkCtx(ctx); err != nil {
+		return wiki.PageInfo{}, err
 	}
-	return ReadMetaFile(path)
+	info := wiki.PageInfo{ID: wiki.PageID(CleanIDWithConfig(string(id), s.cfg)), Permission: 8}
+	path, err := s.pagePath(id)
+	if err != nil {
+		return info, err
+	}
+	stat, err := os.Stat(path)
+	if err == nil {
+		info.Exists = true
+		info.ModTime = stat.ModTime().Unix()
+		info.Size = stat.Size()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return info, &PathError{Op: "stat", Path: path, Err: err}
+	}
+	lockPath, err := LockPathWithConfig(s.dataDir, PageID(id), s.cfg)
+	if err != nil {
+		return info, err
+	}
+	if _, err := os.Stat(lockPath); err == nil {
+		info.Locked = true
+	}
+	revs, err := s.readChanges(id)
+	if err != nil {
+		return info, err
+	}
+	if len(revs) > 0 {
+		info.Revision = revs[0].Date
+	}
+	return info, nil
 }
 
-// WriteMeta writes the .meta file for id.
-func (s *Store) WriteMeta(id wiki.PageID, m MetaData, mergeExisting bool) error {
-	path, err := metaFilePathWithConfig(s.dataDir, string(id), s.cfg)
+// ReadRevision returns the raw text of a revision from the attic.
+func (s *Store) ReadRevision(ctx context.Context, id wiki.PageID, rev int64) (string, error) {
+	return s.ReadPage(ctx, id, rev)
+}
+
+// ListRevisions returns changelog entries, newest first, like
+// PageChangeLog::getRevisions()/getRevisionInfo().
+func (s *Store) ListRevisions(ctx context.Context, id wiki.PageID) ([]wiki.Revision, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	entries, err := s.readChanges(id)
+	if err != nil {
+		return nil, err
+	}
+	revs := make([]wiki.Revision, 0, len(entries))
+	for _, e := range entries {
+		if e.Type == "D" {
+			continue
+		}
+		if exists, err := s.pageExists(id, e.Date); err != nil || !exists {
+			continue
+		}
+		revs = append(revs, wiki.Revision{
+			Rev: e.Date, Time: e.Date, User: e.User, Sum: e.Summary,
+			Size: e.SizeChange, Type: e.Type,
+		})
+	}
+	return revs, nil
+}
+
+// ReadMeta reads the .meta file for id.
+func (s *Store) ReadMeta(ctx context.Context, id wiki.PageID) (wiki.Metadata, error) {
+	if err := checkCtx(ctx); err != nil {
+		return wiki.Metadata{}, err
+	}
+	path, err := s.metaPath(id, ".meta")
+	if err != nil {
+		return wiki.Metadata{}, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return wiki.Metadata{}, nil
+		}
+		return wiki.Metadata{}, err
+	}
+	root, err := DecodePHPSerialize(data)
+	if err != nil {
+		return wiki.Metadata{}, fmt.Errorf("decode meta %s: %w", path, err)
+	}
+	return metaFromPHPWiki(root), nil
+}
+
+// WriteMeta writes the .meta file for id. Unknown fields are preserved when
+// merge is true, as with DokuWiki's p_set_metadata().
+func (s *Store) WriteMeta(ctx context.Context, id wiki.PageID, m wiki.Metadata, merge bool) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	path, err := s.metaPath(id, ".meta")
 	if err != nil {
 		return err
 	}
-	return WriteMetaFile(path, m, mergeExisting)
+	return WriteMetaFile(path, fromWikiMetadata(m), merge)
+}
+
+// ReadMedia returns the raw bytes of a media file.
+func (s *Store) ReadMedia(ctx context.Context, id string) ([]byte, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	path, err := s.mediaPath(wiki.PageID(id))
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("read media %s: %w", id, errNotFound)
+		}
+		return nil, &PathError{Op: "read", Path: path, Err: err}
+	}
+	return data, nil
+}
+
+// WriteMedia stores a media file, archiving the old revision and appending
+// a media changelog entry like media_upload_finish().
+func (s *Store) WriteMedia(ctx context.Context, id string, data []byte, edit wiki.PageEdit) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	cleaned := CleanIDWithConfig(id, s.cfg)
+	if cleaned == "" {
+		return errEmptyID
+	}
+	path, err := s.mediaPath(wiki.PageID(cleaned))
+	if err != nil {
+		return err
+	}
+	oldRev := int64(0)
+	oldSize := int64(0)
+	if info, err := os.Stat(path); err == nil {
+		oldRev = info.ModTime().Unix()
+		oldSize = info.Size()
+	}
+	timestamp := edit.Timestamp
+	if timestamp == 0 {
+		timestamp = time.Now().Unix()
+	}
+	if timestamp <= oldRev {
+		timestamp = oldRev + 1
+	}
+	changeType := "E"
+	if oldRev == 0 {
+		changeType = "C"
+	}
+	if edit.IsDelete {
+		changeType = "D"
+	}
+	summary := edit.Summary
+	if summary == "" && changeType == "C" {
+		summary = "created"
+	}
+
+	if oldRev != 0 {
+		if err := s.writeMediaAttic(wiki.PageID(cleaned), oldRev, path); err != nil {
+			return err
+		}
+	}
+	if changeType == "D" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return &PathError{Op: "remove", Path: path, Err: err}
+		}
+	} else {
+		if err := atomicWrite(path, data, 0o644); err != nil {
+			return err
+		}
+		if err := os.Chtimes(path, time.Unix(timestamp, 0), time.Unix(timestamp, 0)); err != nil {
+			return &PathError{Op: "chtimes", Path: path, Err: err}
+		}
+	}
+	ip := "127.0.0.1"
+	if edit.Target != "" {
+		ip = edit.Target
+	}
+	entry := ChangesEntry{
+		Date: timestamp, IP: ip, Type: changeType, ID: cleaned,
+		User: edit.User, Summary: summary, SizeChange: int64(len(data)) - oldSize,
+	}
+	if changeType == "D" {
+		entry.SizeChange = -oldSize
+	}
+	return s.appendMediaChangelog(entry)
+}
+
+// ListMedia returns all media IDs under namespace ("": all files).
+func (s *Store) ListMedia(ctx context.Context, namespace string) ([]string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(s.dataDir, "media")
+	prefix := ""
+	if namespace != "" {
+		clean := CleanIDWithConfig(namespace, s.cfg)
+		if clean == "" {
+			return nil, errEmptyID
+		}
+		prefix = clean + ":"
+		dir = filepath.Join(dir, filepath.FromSlash(strings.ReplaceAll(clean, ":", "/")))
+	}
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []string{}, nil
+		}
+		return nil, &PathError{Op: "stat", Path: dir, Err: err}
+	}
+	var ids []string
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		decoded, err := decodeFNSegment(name, s.cfg.fnEncode())
+		if err != nil || decoded == "" {
+			return nil
+		}
+		ids = append(ids, prefix+strings.ReplaceAll(decoded, "/", ":"))
+		return nil
+	})
+	if err != nil {
+		return nil, &PathError{Op: "list", Path: dir, Err: err}
+	}
+	SortPageIDs(ids)
+	return ids, nil
+}
+
+// MediaInfo describes a media file (existence, mtime, size, MIME type).
+func (s *Store) MediaInfo(ctx context.Context, id string) (wiki.MediaInfo, error) {
+	if err := checkCtx(ctx); err != nil {
+		return wiki.MediaInfo{}, err
+	}
+	info := wiki.MediaInfo{ID: CleanIDWithConfig(id, s.cfg), Mime: "application/octet-stream"}
+	path, err := s.mediaPath(wiki.PageID(id))
+	if err != nil {
+		return info, err
+	}
+	stat, err := os.Stat(path)
+	if err == nil {
+		info.Exists = true
+		info.ModTime = stat.ModTime().Unix()
+		info.Size = stat.Size()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return info, &PathError{Op: "stat", Path: path, Err: err}
+	}
+	info.Mime = mimeType(info.ID)
+	info.IsImage = strings.HasPrefix(info.Mime, "image/")
+	return info, nil
+}
+
+// Lock creates data/locks/<md5(id)>.lock and returns an idempotent unlocker.
+func (s *Store) Lock(ctx context.Context, id wiki.PageID) (wiki.UnlockFunc, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	path, err := LockPathWithConfig(s.dataDir, PageID(id), s.cfg)
+	if err != nil {
+		return nil, err
+	}
+	acquired, ok, err := AcquireLockAt(path)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("page %s is locked", id)
+	}
+	var once bool
+	return func() error {
+		if once {
+			return nil
+		}
+		once = true
+		return ReleaseLock(acquired)
+	}, nil
+}
+
+// --- helpers -----------------------------------------------------------------
+
+func (s *Store) atticPath(id wiki.PageID, rev int64) (string, error) {
+	return AtticPathWithConfig(s.dataDir, PageID(id), rev, s.cfg)
+}
+
+func (s *Store) mediaPath(id wiki.PageID) (string, error) {
+	clean := CleanIDWithConfig(string(id), s.cfg)
+	rel := strings.ReplaceAll(clean, ":", "/")
+	encoded, err := encodeFNSegment(rel, s.cfg.fnEncode())
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dataDir, "media", filepath.FromSlash(encoded)), nil
+}
+
+func (s *Store) metaPath(id wiki.PageID, ext string) (string, error) {
+	clean := CleanIDWithConfig(string(id), s.cfg)
+	if clean == "" {
+		return "", errEmptyID
+	}
+	rel := strings.ReplaceAll(clean, ":", "/")
+	encoded, err := encodeFNSegment(rel, s.cfg.fnEncode())
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dataDir, "meta", filepath.FromSlash(encoded)) + ext, nil
+}
+
+func (s *Store) changesPath(id wiki.PageID) (string, error) {
+	return s.metaPath(id, ".changes")
+}
+
+// writeAttic writes a complete old revision as <rev>.txt.gz when the store's
+// compression is gzip (DokuWiki's default), matching _io_saveFile().
+func (s *Store) writeAttic(id wiki.PageID, rev int64, text []byte) error {
+	path, err := s.atticPath(id, rev)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
+	}
+	// PHP uses gzopen(..., "wb9") which emits a gzip stream with mtime=0 and
+	// an empty FNAME. Go's gzip.Writer does the same by default.
+	var buf bytes.Buffer
+	w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(text); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	// AtticPathWithConfig already appends ".gz" for the default compression.
+	base := strings.TrimSuffix(strings.TrimSuffix(path, ".gz"), ".bz2")
+	gzPath := base + ".gz"
+	if err := atomicWrite(gzPath, buf.Bytes(), 0o644); err != nil {
+		return err
+	}
+	t := time.Unix(rev, 0)
+	return os.Chtimes(gzPath, t, t)
+}
+
+func (s *Store) appendChangelog(id wiki.PageID, entry ChangesEntry) error {
+	path, err := s.changesPath(id)
+	if err != nil {
+		return err
+	}
+	if err := appendChangelogLine(path, entry); err != nil {
+		return err
+	}
+	// The global changelog is a cache of the recent-changes feed.
+	global := filepath.Join(s.dataDir, "meta", "_dokuwiki.changes")
+	return appendChangelogLine(global, entry)
+}
+
+func (s *Store) appendMediaChangelog(entry ChangesEntry) error {
+	global := filepath.Join(s.dataDir, "meta", "_media.changes")
+	return appendChangelogLine(global, entry)
+}
+
+func appendChangelogLine(path string, entry ChangesEntry) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return &PathError{Op: "open", Path: path, Err: err}
+	}
+	defer f.Close()
+	if _, err := f.WriteString(formatChangesLine(entry)); err != nil {
+		return &PathError{Op: "write", Path: path, Err: err}
+	}
+	return nil
+}
+
+// formatChangesLine mirrors ChangeLogTrait::buildLogLine(): eight tab-separated
+// fields with a trailing newline. Tabs and newlines are stripped from values.
+func formatChangesLine(e ChangesEntry) string {
+	strip := strings.NewReplacer("\t", "", "\n", "")
+	sum := strip.Replace(e.Summary)
+	if runes := []rune(sum); len(runes) > 255 {
+		sum = string(runes[:255])
+	}
+	fields := []string{
+		strconv.FormatInt(e.Date, 10),
+		strip.Replace(e.IP),
+		strip.Replace(e.Type),
+		e.ID,
+		strip.Replace(e.User),
+		sum,
+		strip.Replace(e.Extra),
+		"",
+	}
+	if e.SizeChange != 0 {
+		fields[7] = strconv.FormatInt(e.SizeChange, 10)
+	}
+	return strings.Join(fields, "\t") + "\n"
+}
+
+func (s *Store) readChanges(id wiki.PageID) ([]ChangesEntry, error) {
+	path, err := s.changesPath(id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	entries := make([]ChangesEntry, 0, len(lines))
+	for _, line := range lines {
+		if line == "" {
+			continue
+		}
+		e, err := ParseChangesLine(line)
+		if err != nil {
+			return nil, fmt.Errorf("parse changelog %s: %w", path, err)
+		}
+		entries = append(entries, e)
+	}
+	// Changelog files are append-only; newest entries are last.
+	for i, j := 0, len(entries)-1; i < j; i, j = i+1, j-1 {
+		entries[i], entries[j] = entries[j], entries[i]
+	}
+	return entries, nil
+}
+
+// updatePageMeta mirrors PageFile::updateMetadata(): it writes the persistent
+// creation date/creator and the full last_change entry to both the current
+// and persistent arrays, preserving the key order of p_set_metadata().
+func (s *Store) updatePageMeta(id wiki.PageID, entry ChangesEntry, changeType string, existed bool, timestamp int64) error {
+	path, err := s.metaPath(id, ".meta")
+	if err != nil {
+		return err
+	}
+	root := PHPValue{Type: 'a'}
+	if data, err := os.ReadFile(path); err == nil {
+		root, err = DecodePHPSerialize(data)
+		if err != nil {
+			return fmt.Errorf("decode meta %s: %w", path, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if !root.Has("current") {
+		root = phpArrayAdd(root, phpString("current"), PHPValue{Type: 'a'})
+	}
+	if !root.Has("persistent") {
+		root = phpArrayAdd(root, phpString("persistent"), PHPValue{Type: 'a'})
+	}
+	cur := root.Get("current")
+	pers := root.Get("persistent")
+
+	// On create, both arrays get date.created; on re-create the persistent
+	// creation date is carried over and date.modified is set.
+	if changeType == "C" || changeType == "R" {
+		created := timestamp
+		if pers.Get("date").Get("created").AsInt() != 0 {
+			created = pers.Get("date").Get("created").AsInt()
+		}
+		cur = setDateField(cur, "created", created, false)
+		pers = setDateField(pers, "created", created, false)
+		if changeType == "R" || existed {
+			cur = setDateField(cur, "modified", timestamp, true)
+			pers = setDateField(pers, "modified", timestamp, true)
+		}
+		if entry.User != "" {
+			cur = phpArraySet(cur, phpString("user"), phpString(entry.User))
+			pers = phpArraySet(pers, phpString("user"), phpString(entry.User))
+			cur = phpArraySet(cur, phpString("creator"), phpString(entry.User))
+			pers = phpArraySet(pers, phpString("creator"), phpString(entry.User))
+		}
+	} else if changeType != "M" && changeType != "D" {
+		cur = setDateField(cur, "modified", timestamp, true)
+		pers = setDateField(pers, "modified", timestamp, true)
+		if entry.User != "" {
+			cur = phpArraySet(cur, phpString("user"), phpString(entry.User))
+			pers = phpArraySet(pers, phpString("user"), phpString(entry.User))
+		}
+	}
+
+	if changeType == "D" {
+		// p_purge_metadata empties every non-persistent field.
+		cur = purgeCurrent(cur)
+	} else {
+		lastChange := lastChangeValue(entry)
+		cur = phpArraySet(cur, phpString("last_change"), lastChange)
+		pers = phpArraySet(pers, phpString("last_change"), lastChange)
+	}
+
+	root = phpArraySet(root, phpString("current"), cur)
+	root = phpArraySet(root, phpString("persistent"), pers)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
+	}
+	return atomicWrite(path, EncodePHPSerialize(root), 0o644)
+}
+
+func setDateField(v PHPValue, key string, value int64, modifiedAfter bool) PHPValue {
+	date := v.Get("date")
+	if date.Type != 'a' {
+		date = PHPValue{Type: 'a'}
+	}
+	// PHP writes "created" before "modified" in p_set_metadata().
+	if key == "modified" && !date.Has("created") {
+		date = phpArraySet(date, phpString("created"), phpInt(0))
+	}
+	date = phpArraySet(date, phpString(key), phpInt(value))
+	_ = modifiedAfter
+	return phpArraySet(v, phpString("date"), date)
+}
+
+// lastChangeValue builds the 10-key array DokuWiki stores in last_change.
+func lastChangeValue(e ChangesEntry) PHPValue {
+	v := PHPValue{Type: 'a'}
+	for _, k := range []string{"date", "ip", "type", "id", "user", "sum", "extra", "sizechange"} {
+		v = phpArrayAdd(v, phpString(k), PHPValue{Type: 'N'})
+	}
+	v = phpArraySet(v, phpString("date"), phpInt(e.Date))
+	v = phpArraySet(v, phpString("ip"), phpString(e.IP))
+	v = phpArraySet(v, phpString("type"), phpString(e.Type))
+	v = phpArraySet(v, phpString("id"), phpString(e.ID))
+	v = phpArraySet(v, phpString("user"), phpString(e.User))
+	v = phpArraySet(v, phpString("sum"), phpString(e.Summary))
+	v = phpArraySet(v, phpString("extra"), phpString(e.Extra))
+	if e.SizeChange != 0 {
+		v = phpArraySet(v, phpString("sizechange"), phpInt(e.SizeChange))
+	} else {
+		v = phpArraySet(v, phpString("sizechange"), phpString(""))
+	}
+	v = phpArrayAdd(v, phpString("mode"), phpString("page"))
+	return v
+}
+
+func purgeCurrent(v PHPValue) PHPValue {
+	if v.Type != 'a' {
+		return PHPValue{Type: 'a'}
+	}
+	for i, k := range v.Keys {
+		if k.Type == 's' {
+			v.Vals[i] = phpString("")
+		}
+	}
+	return v
+}
+
+func (s *Store) writeIndexed(id wiki.PageID) error {
+	path, err := s.metaPath(id, ".indexed")
+	if err != nil {
+		return err
+	}
+	return atomicWrite(path, []byte(indexerVersion), 0o644)
+}
+
+func (s *Store) writeMediaAttic(id wiki.PageID, rev int64, current string) error {
+	src, err := os.ReadFile(current)
+	if err != nil {
+		return err
+	}
+	clean := CleanIDWithConfig(string(id), s.cfg)
+	ext := filepath.Ext(clean)
+	base := strings.TrimSuffix(clean, ext)
+	rel := strings.ReplaceAll(base, ":", "/")
+	encoded, err := encodeFNSegment(rel, s.cfg.fnEncode())
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(s.dataDir, "media_attic", filepath.FromSlash(encoded)) + "." + strconv.FormatInt(rev, 10) + ext
+	if err := atomicWrite(path, src, 0o644); err != nil {
+		return err
+	}
+	t := time.Unix(rev, 0)
+	return os.Chtimes(path, t, t)
+}
+
+var mimeTypes = map[string]string{
+	"jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+	"png": "image/png", "svg": "image/svg+xml", "pdf": "application/pdf",
+	"txt": "text/plain", "md": "text/plain", "html": "text/html",
+	"css": "text/css", "js": "application/javascript", "json": "application/json",
+	"zip": "application/zip", "gz": "application/gzip",
+}
+
+// mimeType returns the MIME type for a media ID, matching conf/mime.conf.
+func mimeType(id string) string {
+	dot := strings.LastIndexByte(id, '.')
+	if dot < 0 {
+		return "application/octet-stream"
+	}
+	ext := strings.ToLower(id[dot+1:])
+	if mt, ok := mimeTypes[ext]; ok {
+		return mt
+	}
+	return "application/octet-stream"
+}
+
+// readWikiFile reads a page file, transparently decompressing .gz attic files.
+func readWikiFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(path, ".gz") {
+		r, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		return io.ReadAll(r)
+	}
+	return data, nil
 }
 
 // atomicWrite writes data to path with mode, creating parent directories.
@@ -180,8 +975,6 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
 	}
-	// PHP io_saveFile writes directly (wb); we do the same for byte-level
-	// compatibility, including not adding a trailing newline.
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 	if err != nil {
 		return &PathError{Op: "create", Path: path, Err: err}
@@ -193,40 +986,39 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	if err := f.Close(); err != nil {
 		return &PathError{Op: "close", Path: path, Err: err}
 	}
-	// Match PHP fperm handling: only chmod newly created files.
 	return nil
 }
 
-// encodeFNSegment encodes a cleaned ID path with the configured fnencode.
-func encodeFNSegment(id, fnencode string) (string, error) {
-	if fnencode == "utf-8" {
-		return id, nil
+// AcquireLockAt creates a lock file at an exact path with O_EXCL.
+func AcquireLockAt(path string) (string, bool, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", false, err
 	}
-	if fnencode == "safe" {
-		return safeFNEncode(id), nil
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return path, false, nil
+		}
+		return "", false, err
 	}
-	if isFNSafe(id) {
-		return id, nil
+	if err := f.Close(); err != nil {
+		return path, false, err
 	}
-	encoded := url.QueryEscape(id)
-	encoded = strings.ReplaceAll(encoded, "%2F", "/")
-	encoded = strings.ReplaceAll(encoded, "+", "%20")
-	return encoded, nil
+	return path, true, nil
 }
 
-func decodeFNSegment(name, fnencode string) (string, error) {
-	if fnencode == "utf-8" {
-		if !utf8.ValidString(name) {
-			return "", fmt.Errorf("invalid UTF-8 file name")
-		}
-		return name, nil
-	}
-	decoded, err := url.QueryUnescape(name)
-	if err != nil {
-		return "", err
-	}
-	if !utf8.ValidString(decoded) {
-		return "", fmt.Errorf("invalid UTF-8 after decoding")
-	}
-	return decoded, nil
+// pageIDHash mirrors wikiLockFN(): md5(cleanID($id)) . '.lock'.
+func pageIDHash(id string) string {
+	sum := md5.Sum([]byte(id))
+	return hex.EncodeToString(sum[:])
+}
+
+// SortPageIDs sorts decoded page IDs with DokuWiki's UTF-8 natural collation.
+// PHP uses a Collator with NUMERIC_COLLATION when intl is available, and
+// strnatcasecmp otherwise. We use x/text/collate with the same options.
+func SortPageIDs(ids []string) {
+	c := collate.New(language.English, collate.Numeric, collate.IgnoreCase)
+	sort.SliceStable(ids, func(i, j int) bool {
+		return c.CompareString(ids[i], ids[j]) < 0
+	})
 }
