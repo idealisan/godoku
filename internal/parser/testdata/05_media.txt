@@ -1,0 +1,3 @@
+{{image.png}} and {{image.png|Alt text}} and {{image.png?100x50|Caption}}.
+
+{{ wiki:dokuwiki-128.png |Logo|center }} and {{http://example.com/pic.png|External}}.

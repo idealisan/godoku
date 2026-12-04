@@ -1,0 +1,7 @@
+[[internal_page]] and [[other:page|named link]] and [[doku>toolbar|interwiki]].
+
+[[http://example.com|external]] and http://plain.example.com/path?a=1&b=2.
+
+Mail <andi@example.com> and [[mailme@example.com|mail name]].
+
+[[nofollow|link]] [[this#section|hash link]].

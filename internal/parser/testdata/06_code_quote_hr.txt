@@ -1,0 +1,21 @@
+<code>
+hello <world> & more
+</code>
+
+<file mycode.txt>
+file contents
+</file>
+
+`` inline code `` and ` single backtick `.
+
+  indented code line
+  second line
+
+> quoted text
+> second quote line
+
+----
+
+text above hr
+---
+text below hr
