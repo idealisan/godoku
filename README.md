@@ -32,6 +32,7 @@
 - `internal/parser/` — wiki 语法解析与 XHTML 渲染
 - `internal/api/` — XML-RPC / JSON-RPC 兼容接口
 - `internal/web/` — Web 页面与默认模板渲染
+- `internal/adapters/` — 把上述各层桥接/组装起来的适配器与集成测试
 - `cmd/godoku/` — 可执行 HTTP 服务
 - `docs/ROADMAP.md` — 兼容性路线图与分工
 
@@ -53,12 +54,28 @@
 ```bash
 go build ./...
 go test ./...
-go run ./cmd/godoku
 ```
+
+## 运行
+
+```bash
+go run ./cmd/godoku \
+  -addr :8080 \
+  -data /path/to/dokuwiki/data \
+  -start wiki:welcome \
+  -remote-user ''   # 留空以启用远程 API（PHP 默认 '!!not set!!' 为禁用）
+```
+
+服务启动后：
+
+- `http://localhost:8080/doku.php?id=wiki:welcome` — 与 PHP 原版兼容的页面视图
+- `/lib/exe/xmlrpc.php`、`/lib/exe/jsonrpc.php` — 远程 API 端点
 
 ## 开发状态
 
-项目骨架已建立，四个兼容层正在并行开发中。进展与差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`。
+四个兼容层（存储、解析、远程 API、Web 模板）均已实现并合并到 `main`，且已通过组装后的端到端集成测试：用真实 DokuWiki data 目录启动 Go 服务，页面视图返回 200，XML-RPC `wiki.getPage` 返回真实页面源码。
+
+各层的字节级兼容范围与已知差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`。
 
 ## License
 
