@@ -400,4 +400,3 @@ func (h *Handler) renderSearch(w http.ResponseWriter, r *http.Request, id string
 	}
 	h.renderWithBody(w, r, id, "search", b.String())
 }
-

@@ -369,25 +369,12 @@ func TestWritePageChangelogGolden(t *testing.T) {
 	// Meta golden: full byte comparison with PHP key order.
 	metaPath, _ := s.metaPath(wiki.PageID("test:golden"), ".meta")
 	gotMeta := string(mustRead(t, metaPath))
-	wantMeta := `a:2:{s:7:"current";a:5:{s:4:"date";a:2:{s:7:"created";i:1796401695;s:8:"modified";i:1796401706;}s:11:"last_change";a:10:{s:4:"date";i:1796401706;s:2:"ip";s:9:"127.0.0.1";s:4:"type";s:1:"E";s:2:"id";s:11:"test:golden";s:4:"user";s:0:"";s:3:"sum";s:12:"a small edit";s:5:"extra";s:0:"";s:10:"sizechange";i:1;s:4:"mode";s:4:"page";}s:4:"user";s:0:"";s:7:"creator";s:0:"";s:8:"internal";a:2:{s:5:"cache";b:1;s:3:"toc";b:1;}}s:10:"persistent";a:4:{s:4:"date";a:2:{s:7:"created";i:1796401695;s:8:"modified";i:1796401706;}s:11:"last_change";a:10:{s:4:"date";i:1796401706;s:2:"ip";s:9:"127.0.0.1";s:4:"type";s:1:"E";s:2:"id";s:11:"test:golden";s:4:"user";s:0:"";s:3:"sum";s:12:"a small edit";s:5:"extra";s:0:"";s:10:"sizechange";i:1;s:4:"mode";s:4:"page";}s:4:"user";s:0:"";s:7:"creator";s:0:"";}}`
-	// The current array additionally contains renderer-produced fields in
-	// PHP; our store only maintains file-backed metadata. Compare the
-	// persistent array exactly and verify the current array's known keys.
-	root, err := DecodePHPSerialize([]byte(gotMeta))
-	if err != nil {
-		t.Fatal(err)
+	// Full byte-for-byte golden, including the renderer-produced current
+	// fields (title/description/TOC/abstract/relation/internal).
+	wantMeta := `a:2:{s:7:"current";a:7:{s:4:"date";a:2:{s:7:"created";i:1796401695;s:8:"modified";i:1796401706;}s:4:"user";s:0:"";s:7:"creator";s:0:"";s:11:"description";a:2:{s:15:"tableofcontents";a:0:{}s:8:"abstract";s:14:"second version";}s:8:"relation";a:1:{s:10:"firstimage";s:0:"";}s:8:"internal";a:2:{s:5:"cache";b:1;s:3:"toc";b:1;}s:11:"last_change";a:10:{s:4:"date";i:1796401706;s:2:"ip";s:9:"127.0.0.1";s:4:"type";s:1:"E";s:2:"id";s:11:"test:golden";s:4:"user";s:0:"";s:3:"sum";s:12:"a small edit";s:5:"extra";s:0:"";s:10:"sizechange";i:1;s:9:"timestamp";i:1796401706;s:4:"mode";s:4:"page";}}s:10:"persistent";a:4:{s:4:"date";a:1:{s:7:"created";i:1796401695;}s:4:"user";s:0:"";s:7:"creator";s:0:"";s:11:"last_change";a:10:{s:4:"date";i:1796401706;s:2:"ip";s:9:"127.0.0.1";s:4:"type";s:1:"E";s:2:"id";s:11:"test:golden";s:4:"user";s:0:"";s:3:"sum";s:12:"a small edit";s:5:"extra";s:0:"";s:10:"sizechange";i:1;s:9:"timestamp";i:1796401706;s:4:"mode";s:4:"page";}}}`
+	if gotMeta != wantMeta {
+		t.Errorf("full meta bytes differ\n got: %s\nwant: %s", gotMeta, wantMeta)
 	}
-	pers := root.Get("persistent")
-	if got := EncodePHPSerialize(pers); string(got) != wantMetaPersistent {
-		t.Errorf("persistent meta bytes differ\n got: %s\nwant: %s", got, wantMetaPersistent)
-	}
-	if got := root.Get("current").Get("date").Get("created").AsInt(); got != 1796401695 {
-		t.Errorf("current.date.created = %d", got)
-	}
-	if got := root.Get("current").Get("last_change").Get("sum").AsString(); got != "a small edit" {
-		t.Errorf("current.last_change.sum = %q", got)
-	}
-	_ = wantMeta // documents the full PHP golden shape
 
 	// Index marker.
 	indexed, _ := s.metaPath(wiki.PageID("test:golden"), ".indexed")
@@ -409,14 +396,14 @@ func TestWritePageChangelogGolden(t *testing.T) {
 	}
 }
 
-const wantMetaPersistent = `a:2:{s:4:"date";a:2:{s:7:"created";i:1796401695;s:8:"modified";i:1796401706;}s:11:"last_change";a:9:{s:4:"date";i:1796401706;s:2:"ip";s:9:"127.0.0.1";s:4:"type";s:1:"E";s:2:"id";s:11:"test:golden";s:4:"user";s:0:"";s:3:"sum";s:12:"a small edit";s:5:"extra";s:0:"";s:10:"sizechange";i:1;s:4:"mode";s:4:"page";}}`
+const wantMetaPersistent = `a:4:{s:4:"date";a:1:{s:7:"created";i:1796401695;}s:4:"user";s:0:"";s:7:"creator";s:0:"";s:11:"last_change";a:10:{s:4:"date";i:1796401706;s:2:"ip";s:9:"127.0.0.1";s:4:"type";s:1:"E";s:2:"id";s:11:"test:golden";s:4:"user";s:0:"";s:3:"sum";s:12:"a small edit";s:5:"extra";s:0:"";s:10:"sizechange";i:1;s:9:"timestamp";i:1796401706;s:4:"mode";s:4:"page";}}`
 
 func TestDeletePageChangelog(t *testing.T) {
 	dir := t.TempDir()
 	s, _ := NewStore(dir)
 	ctx := context.Background()
 	if err := s.WritePage(ctx, wiki.PageID("test:delme"), "to be deleted\n",
-		wiki.PageEdit{Timestamp: 1796401696, Summary: "created"}); err != nil {
+		wiki.PageEdit{Timestamp: 1796401706, Summary: "created"}); err != nil {
 		t.Fatal(err)
 	}
 	pagePath, _ := s.pagePath(wiki.PageID("test:delme"))
@@ -428,7 +415,7 @@ func TestDeletePageChangelog(t *testing.T) {
 		t.Fatal(err)
 	}
 	changesPath, _ := s.changesPath(wiki.PageID("test:delme"))
-	want := "1796401696\t127.0.0.1\tC\ttest:delme\t\tcreated\t\t14\n" +
+	want := "1796401706\t127.0.0.1\tC\ttest:delme\t\tcreated\t\t14\n" +
 		"1796401707\t127.0.0.1\tD\ttest:delme\t\tremoved\t\t-14\n"
 	if got := string(mustRead(t, changesPath)); got != want {
 		t.Errorf("delete changes differ\n got: %q\nwant: %q", got, want)

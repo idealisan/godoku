@@ -149,5 +149,3 @@ func (h *Handler) serveGenerated(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	}
 }
-
-

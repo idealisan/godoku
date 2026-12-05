@@ -129,16 +129,19 @@ func (p *phpDecoder) value() (PHPValue, error) {
 		if err != nil {
 			return PHPValue{}, err
 		}
-		n, err := strconv.Atoi(string(length))
+		n, err := strconv.ParseInt(string(length), 10, 64)
 		if err != nil || n < 0 {
 			return PHPValue{}, fmt.Errorf("serialize: invalid string length %q", length)
 		}
 		p.expect('"')
-		if p.pos+n > len(p.data) {
+		// Guard against integer overflow: compare remaining bytes before
+		// converting to int, so huge lengths cannot wrap p.pos+n.
+		if n > int64(len(p.data)-p.pos) {
 			return PHPValue{}, fmt.Errorf("serialize: string longer than input")
 		}
-		s := string(p.data[p.pos : p.pos+n])
-		p.pos += n
+		end := p.pos + int(n)
+		s := string(p.data[p.pos:end])
+		p.pos = end
 		p.expect('"')
 		p.expect(';')
 		return PHPValue{Type: 's', Str: s}, nil
@@ -148,13 +151,19 @@ func (p *phpDecoder) value() (PHPValue, error) {
 		if err != nil {
 			return PHPValue{}, err
 		}
-		n, err := strconv.Atoi(string(length))
+		n, err := strconv.ParseInt(string(length), 10, 64)
 		if err != nil || n < 0 {
 			return PHPValue{}, fmt.Errorf("serialize: invalid array length %q", length)
 		}
+		// Each array element needs at least two bytes ("N;"), so an absurd
+		// count cannot possibly fit in the remaining input. This also keeps
+		// make() from allocating an unbounded slice.
+		if n > int64(len(p.data)-p.pos)/2 {
+			return PHPValue{}, fmt.Errorf("serialize: array length exceeds input")
+		}
 		p.expect('{')
-		v := PHPValue{Type: 'a', Keys: make([]PHPValue, 0, n), Vals: make([]PHPValue, 0, n)}
-		for i := 0; i < n; i++ {
+		v := PHPValue{Type: 'a', Keys: make([]PHPValue, 0, int(n)), Vals: make([]PHPValue, 0, int(n))}
+		for i := int64(0); i < n; i++ {
 			k, err := p.value()
 			if err != nil {
 				return PHPValue{}, err
