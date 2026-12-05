@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net/http"
 	"strings"
 
 	"github.com/idealisan/godoku/internal/wiki"
@@ -53,5 +54,30 @@ func (a *authStub) Login(_ context.Context, user, pass string) (bool, error) {
 }
 
 func (a *authStub) Logoff(context.Context) error { return nil }
+
+func (a *authStub) IsAdmin(p wiki.Principal) bool {
+	return a.admin || authIsMember("admin,@admin", p.User, p.Groups)
+}
+
+func (a *authStub) IsManager(p wiki.Principal) bool {
+	return a.IsAdmin(p) || authIsMember("manager,@manager", p.User, p.Groups)
+}
+
+func (a *authStub) UserInfo(_ context.Context, user string) (wiki.Principal, bool) {
+	if user != a.user && user != "john" && user != "admin" {
+		return wiki.Principal{}, false
+	}
+	return wiki.Principal{User: user, Name: "John Doe", Mail: "john@example.com", Groups: a.groups, Admin: a.admin}, true
+}
+
+func (a *authStub) RestorePrincipalFromRequest(r *http.Request) wiki.Principal {
+	user := r.Header.Get("REMOTE_USER")
+	if user == "" {
+		user = a.user
+	}
+	return wiki.Principal{User: user, Groups: a.groups, Admin: a.admin}
+}
+
+func (a *authStub) SessionID(context.Context) string { return "test-session" }
 
 var _ wiki.Auth = (*authStub)(nil)

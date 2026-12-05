@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/idealisan/godoku/internal/phpcompat"
+	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
@@ -270,6 +271,13 @@ func sGetMediaHistory(ctx context.Context, args []Value) (Value, error) {
 	if len(args) < 1 {
 		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument media"}
 	}
+	first := int64(0)
+	if len(args) > 1 {
+		first = args[1].phpInt()
+	}
+	if first < 0 {
+		first = 0
+	}
 	id, err := checkMedia(ctx, s, args[0].phpString(), 1)
 	if err != nil {
 		return Nil(), err
@@ -278,7 +286,61 @@ func sGetMediaHistory(ctx context.Context, args []Value) (Value, error) {
 	if err != nil || !info.Exists {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
 	}
-	return Array(), nil
+	// F07: read real MediaChange entries from the store's media changelog.
+	// PHP skips the current revision ($first - 1), scans newest-first and
+	// returns at most $conf['recent'] entries.
+	revs, err := s.Store.ListMediaRevisions(ctx, id)
+	if err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	limit := s.Config.Recent
+	if limit <= 0 {
+		limit = 20
+	}
+	// Enrich from the raw media changelog so IP/size-change are real values.
+	changes := readMediaChanges(s, id)
+	changeByRev := make(map[int64]storage.ChangesEntry, len(changes))
+	for _, e := range changes {
+		changeByRev[e.Date] = e
+	}
+	items := make([]Value, 0, limit)
+	skipped, emitted := int64(0), 0
+	// Store.ListMediaRevisions returns the changelog newest-first (PHP's
+	// getRevisions() order), so scan forward.
+	for i := 0; i < len(revs); i++ {
+		r := revs[i]
+		if r.Rev == 0 {
+			continue
+		}
+		if skipped < first {
+			skipped++
+			continue
+		}
+		if e, ok := changeByRev[r.Rev]; ok {
+			r.User, r.Sum, r.Size, r.Type = e.User, e.Summary, e.SizeChange, e.Type
+		}
+		items = append(items, mediaChangeValue(id, r, changeByRev[r.Rev].IP))
+		emitted++
+		if emitted >= limit {
+			break
+		}
+	}
+	return Array(items...), nil
+}
+
+// mediaChangeValue builds the PHP Response\MediaChange struct in insertion
+// order: id, revision, author, ip, summary, type, sizechange.
+func mediaChangeValue(id string, r wiki.MediaRevision, ip string) Value {
+	author := r.User
+	return Struct(
+		Member{"id", String(id)},
+		Member{"revision", Int(r.Rev)},
+		Member{"author", String(author)},
+		Member{"ip", String(ip)},
+		Member{"summary", String(r.Sum)},
+		Member{"type", String(r.Type)},
+		Member{"sizechange", Int(r.Size)},
+	)
 }
 
 func sGetRecentMediaChanges(ctx context.Context, args []Value) (Value, error) {
@@ -595,13 +657,27 @@ func sLegacyGetRecentChanges(ctx context.Context, args []Value) (Value, error) {
 		id, _ := change.Get("id")
 		rev, _ := change.Get("revision")
 		author, _ := change.Get("author")
+		// F15: PHP reads the current file's ACL level and byte size.
+		pageID := wiki.PageID(cleanID(id.phpString()))
+		perms, size := 8, int64(0)
+		if s, err := serverFrom(ctx); err == nil {
+			if s.Auth != nil {
+				perms = s.Auth.CheckAccess(ctx, pageID, currentPrincipal(ctx, s))
+			}
+			if info, err := s.Store.PageInfo(ctx, pageID); err == nil {
+				size = info.Size
+				if info.Permission != 0 {
+					perms = info.Permission
+				}
+			}
+		}
 		out = append(out, Struct(
 			Member{"name", id},
 			Member{"lastModified", DateUnix(rev.phpInt())},
 			Member{"author", author},
 			Member{"version", rev},
-			Member{"perms", Int(8)},
-			Member{"size", Int(0)},
+			Member{"perms", Int(int64(perms))},
+			Member{"size", Int(size)},
 		))
 	}
 	return Array(out...), nil
@@ -617,13 +693,24 @@ func sLegacyGetRecentMediaChanges(ctx context.Context, args []Value) (Value, err
 		id, _ := change.Get("id")
 		rev, _ := change.Get("revision")
 		author, _ := change.Get("author")
+		// F15: real ACL level and media size like PHP's legacy wrapper.
+		cleaned := cleanID(id.phpString())
+		perms, size := 8, int64(0)
+		if s, err := serverFrom(ctx); err == nil {
+			if s.Auth != nil {
+				perms = s.Auth.CheckAccess(ctx, wiki.PageID(mediaACLPath(cleaned)), currentPrincipal(ctx, s))
+			}
+			if info, err := s.Store.MediaInfo(ctx, cleaned, 0); err == nil && info.Exists {
+				size = info.Size
+			}
+		}
 		out = append(out, Struct(
 			Member{"name", id},
 			Member{"lastModified", DateUnix(rev.phpInt())},
 			Member{"author", author},
 			Member{"version", rev},
-			Member{"perms", Int(8)},
-			Member{"size", Int(0)},
+			Member{"perms", Int(int64(perms))},
+			Member{"size", Int(size)},
 		))
 	}
 	return Array(out...), nil

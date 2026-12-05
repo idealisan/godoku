@@ -116,6 +116,29 @@ func (s *Server) call(ctx context.Context, name string, args []Value) (Value, er
 			}}
 		}
 	}
+	// PHP's call_user_func_array() raises ArgumentCountError before the method
+	// body runs. Api::call() catches it and rethrows as -32602 with the
+	// reflection-shaped message. Apply the same check centrally so both
+	// transports (and direct callers) get identical behavior.
+	minArgs := 0
+	for _, p := range m.params {
+		if !p.optional {
+			minArgs++
+		}
+	}
+	if len(args) < minArgs {
+		return Nil(), tooFewArgsError(name, m.params, len(args))
+	}
+	// PHP fills missing optional parameters with their documented defaults;
+	// several Go handlers index args directly, so pad here as well.
+	if len(args) < len(m.params) {
+		padded := make([]Value, len(m.params))
+		copy(padded, args)
+		for i := len(args); i < len(m.params); i++ {
+			padded[i] = m.params[i].def
+		}
+		args = padded
+	}
 	return m.fn(ctx, args)
 }
 
