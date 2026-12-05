@@ -9,6 +9,11 @@ package auth
 
 import (
 	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -60,9 +65,14 @@ type Config struct {
 	// Passcrypt mirrors $conf['passcrypt']. Empty means "bcrypt".
 	Passcrypt string
 	// CookieSalt is the secret used to encrypt the credential cookie. It
-	// corresponds to data/meta/_htcookiesalt2 in PHP. Empty disables cookie
-	// encryption; session-only login still works.
+	// corresponds to data/meta/_htcookiesalt2 in PHP. When empty, New reads
+	// (or creates) that file under MetaDir; MetaDir defaults to
+	// <UsersFile's data dir>/meta. When no file is available it falls back to
+	// SecuritySalt, then to "godoku" for standalone use.
 	CookieSalt string
+	// MetaDir is the DokuWiki data/meta directory containing _htcookiesalt2.
+	// When set, New loads the cookie salt from that file.
+	MetaDir string
 	// RememberMe mirrors $conf['rememberme']. When false, cookies are bound
 	// to the current session and expire when the browser closes.
 	RememberMe bool
@@ -118,6 +128,70 @@ type aclRule struct {
 
 var _ wiki.Auth = (*Auth)(nil)
 
+// resolveCookieSalt returns the secret for credential cookies. When a meta
+// directory is configured (or can be derived from a DokuWiki conf/users file)
+// the PHP salt file takes precedence: cookies must remain valid across the
+// Go/PHP boundary. Otherwise the explicitly configured salt is used, with
+// "godoku" as the standalone fallback.
+func resolveCookieSalt(cfg Config) (string, error) {
+	metaDir := cfg.MetaDir
+	if metaDir == "" {
+		metaDir = deriveMetaDir(cfg.UsersFile)
+	}
+	if metaDir == "" {
+		metaDir = deriveMetaDir(cfg.ACLFile)
+	}
+	if metaDir == "" {
+		if cfg.CookieSalt != "" {
+			return cfg.CookieSalt, nil
+		}
+		return "godoku", nil
+	}
+	return loadCookieSalt(metaDir)
+}
+
+// deriveMetaDir maps "<site>/conf/users.auth.php" to "<site>/data/meta",
+// DokuWiki's standard layout. It returns "" for unrelated paths so callers
+// that use temporary files are unaffected.
+func deriveMetaDir(path string) string {
+	if path == "" {
+		return ""
+	}
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) != "conf" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(dir), "data", "meta")
+}
+
+// loadCookieSalt mirrors PHP's auth_cookiesalt(false, true): the secure cookie
+// salt lives in <metadir>/_htcookiesalt2 as a lowercase hex string (PHP writes
+// bin2hex(random_bytes(64))). An existing file is read verbatim so cookies
+// remain valid across restarts and across the Go/PHP implementations; a
+// missing or empty file is generated once and written back.
+func loadCookieSalt(metaDir string) (string, error) {
+	if metaDir == "" {
+		return "godoku", nil
+	}
+	if err := os.MkdirAll(metaDir, 0755); err != nil {
+		return "", fmt.Errorf("auth: create meta dir: %w", err)
+	}
+	path := filepath.Join(metaDir, "_htcookiesalt2")
+	b, err := os.ReadFile(path)
+	if err == nil {
+		if salt := strings.TrimSpace(string(b)); salt != "" {
+			return salt, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("auth: read cookie salt: %w", err)
+	}
+	salt := hex.EncodeToString(randomBytes(64))
+	if err := os.WriteFile(path, []byte(salt), 0644); err != nil {
+		return "", fmt.Errorf("auth: write cookie salt: %w", err)
+	}
+	return salt, nil
+}
+
 // New builds an Auth from cfg. ACL rules are loaded from cfg.ACLFile when set
 // and appended with cfg.ACL. A missing ACL file is not an error: PHP's
 // auth_loadACL() returns an empty array in that case.
@@ -126,6 +200,11 @@ func New(cfg Config) (*Auth, error) {
 	for k, v := range cfg.Users {
 		users[k] = v
 	}
+	salt, err := resolveCookieSalt(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.CookieSalt = salt
 	a := &Auth{cfg: cfg, users: users, sessions: make(map[string]sessionInfo)}
 	if cfg.UsersFile != "" {
 		records, err := readUserFile(cfg.UsersFile)

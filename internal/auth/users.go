@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/md5"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +35,40 @@ var (
 	ErrNotSupported = errors.New("operation not supported by the authentication backend")
 )
 
+// GeneratePassword mirrors PHP's auth_pwgen(): three pronounceable syllables
+// built from consonants, vowels and either, followed by a special character
+// and a two-digit number. The result is suitable for CreateUser when no
+// password was supplied; the caller should notify the user out of band.
+func GeneratePassword() string {
+	const consonants = "bcdfghjklmnprstvwz"
+	const vowels = "aeiou"
+	const both = consonants + vowels
+	const specials = "!$%&?+*~#-_:.;,"
+	pick := func(s string) byte { return s[int(randomBytes(1)[0])%len(s)] }
+	var b strings.Builder
+	for i := 0; i < 3; i++ {
+		b.WriteByte(pick(consonants))
+		b.WriteByte(pick(vowels))
+		b.WriteByte(pick(both))
+	}
+	b.WriteByte(pick(specials))
+	fmt.Fprintf(&b, "%02d", 10+int(randomBytes(1)[0])%90)
+	return b.String()
+}
+
+// CreateUserGenerated creates a user with a generated password and returns
+// the cleartext password so the caller can send a notification. It returns
+// (password, true, nil) when a password was generated and the user should be
+// notified; the boolean is always true on success because a generated
+// password is never shown to the user automatically.
+func (a *Auth) CreateUserGenerated(ctx context.Context, user, name, email, group string) (string, bool, error) {
+	password := GeneratePassword()
+	if err := a.CreateUser(ctx, user, password, name, email, group); err != nil {
+		return "", false, err
+	}
+	return password, true, nil
+}
+
 // CreateUser appends a user to conf/users.auth.php. It mirrors authplain's
 // createUser(): the user must not already exist, the password is hashed with
 // auth_cryptPassword(), and the default group is added when group is empty.
@@ -43,6 +79,9 @@ var (
 func (a *Auth) CreateUser(ctx context.Context, user, password, name, email, group string) error {
 	if a.cfg.UsersFile == "" {
 		return ErrNoUserFile
+	}
+	if password == "" {
+		password = GeneratePassword()
 	}
 	// stripctl() from inc/common.php: remove all control characters.
 	user = stripControl(user)
@@ -188,42 +227,51 @@ func (a *Auth) Login(ctx context.Context, user, password string) (bool, error) {
 		return false, nil
 	}
 
-	p := a.decorate(wiki.Principal{User: user})
-	identity := UserInfo{Name: p.User, Groups: p.Groups}
-	if a.records != nil {
-		if record, ok := a.records[user]; ok {
-			identity = record.UserInfo
-		}
-	}
+	name, mail, groups := a.userFields(user)
+	identity := UserInfo{Name: name, Mail: mail, Groups: groups}
+	sid := a.SessionID(ctx)
+	sticky := a.cfg.RememberMe
+	encrypted := authEncrypt([]byte(password), a.cookieSecret(sticky, sid))
+	sum := sha1.Sum(encrypted)
 	a.mu.Lock()
-	a.sessions[a.sessionID(ctx)] = sessionInfo{
-		User: user, Info: identity, Time: time.Now(),
+	a.sessions[sid] = sessionInfo{
+		User: user, PassSHA: hex.EncodeToString(sum[:]),
+		Info: identity, Time: time.Now(),
 	}
 	a.mu.Unlock()
 	// Login sets the principal on the context used by the caller, like PHP's
 	// auth_login() sets $_SERVER['REMOTE_USER']. context values are immutable,
 	// so callers should use the context returned by LoginContext when they
 	// need the new principal downstream.
-	a.WritePrincipal(ctx, wiki.Principal{User: user, Groups: identity.Groups, Admin: a.IsAdmin(wiki.Principal{User: user, Groups: identity.Groups})})
-	a.writeCookie(ctx, user, password)
+	p := a.principalFor(user, identity, sticky)
+	a.WritePrincipal(ctx, p)
+	a.writeCookie(ctx, user, encrypted, sticky)
 	return true, nil
+}
+
+// LoginContextHTTP attaches w/r to ctx with WithHTTPContext and then calls
+// LoginContext, so writeCookie takes effect. It is the convenience entry point
+// for web handlers that perform a form login.
+func (a *Auth) LoginContextHTTP(ctx context.Context, w http.ResponseWriter, r *http.Request, user, password string) (context.Context, bool, error) {
+	return a.LoginContext(WithHTTPContext(ctx, w, r), user, password)
 }
 
 // LoginContext is like Login but returns a context carrying the principal of
 // the newly logged-in user. The server handler should use it for subsequent
-// request processing so WhoAmI() sees the authenticated user.
+// request processing so WhoAmI() sees the authenticated user. ctx must already
+// carry WithHTTPContext (see LoginContextHTTP) for the cookie to be written.
 func (a *Auth) LoginContext(ctx context.Context, user, password string) (context.Context, bool, error) {
 	ok, err := a.Login(ctx, user, password)
 	if !ok || err != nil {
 		return ctx, ok, err
 	}
 	// Find the freshly stored session to build the principal.
+	sid := a.SessionID(ctx)
 	a.mu.Lock()
-	info := a.sessions[a.sessionID(ctx)]
+	info := a.sessions[sid]
 	a.mu.Unlock()
-	p := wiki.Principal{User: info.User, Groups: info.Info.Groups}
-	p.Admin = a.IsAdmin(p)
-	return WithPrincipal(ctx, p), true, nil
+	p := a.principalFor(info.User, info.Info, a.cfg.RememberMe)
+	return WithSessionID(WithPrincipal(ctx, p), sid), true, nil
 }
 
 func (a *Auth) passwordFor(user string) (string, bool) {
@@ -243,7 +291,7 @@ func (a *Auth) passwordFor(user string) (string, bool) {
 // auth_logoff(): always succeeds, even when nobody is logged in.
 func (a *Auth) Logoff(ctx context.Context) error {
 	a.mu.Lock()
-	delete(a.sessions, a.sessionID(ctx))
+	delete(a.sessions, a.SessionID(ctx))
 	a.mu.Unlock()
 	a.WritePrincipal(ctx, wiki.Principal{})
 	a.clearCookie(ctx)
@@ -422,19 +470,6 @@ type httpContextValue struct {
 	r *http.Request
 }
 
-func (a *Auth) sessionID(ctx context.Context) string {
-	if v, ok := ctx.Value(httpContextKey{}).(httpContextValue); ok && v.r != nil {
-		if c, err := v.r.Cookie(a.cookieName()); err == nil {
-			return c.Value
-		}
-		return "anonymous"
-	}
-	if p, ok := principalFromContext(ctx); ok && p.User != "" {
-		return p.User
-	}
-	return "background"
-}
-
 func (a *Auth) cookieName() string {
 	// PHP: DOKU_COOKIE = 'DW' . md5(DOKU_REL . (securecookie ? port : '')).
 	base := a.cfg.BasePath
@@ -454,29 +489,32 @@ func (a *Auth) WritePrincipal(ctx context.Context, p wiki.Principal) {
 	}
 }
 
-func (a *Auth) writeCookie(ctx context.Context, user, password string) {
+// writeCookie emits the DokuWiki credential cookie. encrypted is the output
+// of authEncrypt() over the cleartext password using cookieSecret(sticky,sid),
+// already computed in Login so the session cache can store its sha1 exactly
+// like PHP's auth_setCookie().
+func (a *Auth) writeCookie(ctx context.Context, user string, encrypted []byte, sticky bool) {
 	v, ok := ctx.Value(httpContextKey{}).(httpContextValue)
 	if !ok || v.w == nil {
 		return
 	}
-	sticky := 0
-	if a.cfg.RememberMe {
-		sticky = 1
+	stickyInt := 0
+	if sticky {
+		stickyInt = 1
 	}
-	secret := a.cfg.CookieSalt
-	if secret == "" {
-		secret = "godoku"
-	}
-	encrypted := authEncrypt([]byte(password), secret)
 	cookie := base64.StdEncoding.EncodeToString([]byte(user)) + "|" +
-		fmt.Sprintf("%d", sticky) + "|" + base64.StdEncoding.EncodeToString(encrypted)
+		strconv.Itoa(stickyInt) + "|" + base64.StdEncoding.EncodeToString(encrypted)
 	path := a.cfg.BasePath
 	if path == "" {
 		path = "/"
 	}
+	maxAge := 0
+	if sticky {
+		maxAge = 60 * 60 * 24 * 365
+	}
 	http.SetCookie(v.w, &http.Cookie{
 		Name: a.cookieName(), Value: cookie, Path: path, HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
+		MaxAge: maxAge, SameSite: http.SameSiteLaxMode,
 	})
 }
 
@@ -495,20 +533,40 @@ func (a *Auth) clearCookie(ctx context.Context) {
 	})
 }
 
-// UserInfo returns the profile of a user as plain strings, allowing other
-// packages (e.g. the web user actions) to query it without depending on
-// auth.UserInfo. It mirrors the helper provided by the simpler backend.
-func (a *Auth) UserInfo(user string) (name, email string, groups []string, ok bool) {
-	a.mu.Lock()
-	rec, found := a.records[user]
-	if !found {
-		rec, found = a.usersToRecord(user)
+// UserInfo returns the full profile of user as a wiki.Principal, including
+// admin/manager flags. It implements wiki.Auth.UserInfo and is used by the
+// remote API's whoAmI implementation. It returns false when the user is not
+// known to the backend.
+func (a *Auth) UserInfo(ctx context.Context, user string) (wiki.Principal, bool) {
+	raw := strings.TrimSpace(stripControl(user))
+	user = strings.TrimSpace(a.cleanUser(raw))
+	if user == "" {
+		return wiki.Principal{}, false
 	}
-	a.mu.Unlock()
-	if !found {
-		return "", "", nil, false
+	a.mu.RLock()
+	_, inRecords := a.records[user]
+	_, inUsers := a.users[user]
+	if !inRecords && !inUsers && raw != user {
+		_, inRecords = a.records[raw]
+		_, inUsers = a.users[raw]
+		if inRecords || inUsers {
+			user = raw
+		}
 	}
-	return rec.Name, rec.Mail, append([]string{}, rec.Groups...), true
+	a.mu.RUnlock()
+	if !inRecords && !inUsers {
+		return wiki.Principal{}, false
+	}
+	name, mail, groups := a.userFields(user)
+	p := a.principalFor(user, UserInfo{Name: name, Mail: mail, Groups: groups}, a.cfg.RememberMe)
+	return p, true
+}
+
+// UserInfoFields returns a user's profile as plain strings. It is a helper for
+// callers that do not need a wiki.Principal (e.g. web user actions).
+func (a *Auth) UserInfoFields(user string) (name, email string, groups []string, ok bool) {
+	name, email, groups = a.userFields(user)
+	return name, email, groups, name != "" || email != "" || len(groups) > 0
 }
 
 // usersToRecord builds a record from cfg.Users when no full user file is
