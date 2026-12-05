@@ -17,6 +17,14 @@ import (
 type xhtmlRenderer struct {
 	cfg Config
 
+	// footnoteCounter is the per-render footnote ID source. In production
+	// (Render) each call starts at 1, like PHP's php -S request lifecycle.
+	// RenderText (the golden-fixture path) opts into the process-wide
+	// phpFootnoteCounter instead, because the PHP generator rendered all
+	// fixtures in one process with a function-static counter.
+	footnoteCounter          int
+	useGlobalFootnoteCounter bool
+
 	doc            strings.Builder
 	store          string
 	footnotes      []string
@@ -246,10 +254,12 @@ func (r *xhtmlRenderer) footnoteOpen() {
 	r.doc.Reset()
 }
 
-// phpFootnoteCounter emulates DokuWiki's function-static $fnid: it keeps
-// incrementing across renders in one process. Fixture 15 was generated after
-// several other fixtures in the same PHP process, hence its IDs start at 5.
-// Renders may run concurrently, so increments must be atomic.
+// phpFootnoteCounter emulates DokuWiki's function-static $fnid for the
+// RenderText/golden-fixture path: it keeps incrementing across renders in one
+// process. Fixture 15 was generated after several other fixtures in the same
+// PHP process, hence its IDs start at 5. Renders may run concurrently, so
+// increments must be atomic. The production Render path uses a per-render
+// counter instead, because php -S resets PHP's static state per request.
 var phpFootnoteCounter atomic.Int64
 
 func resetFootnoteCounter() { phpFootnoteCounter.Store(0) }
@@ -267,7 +277,13 @@ func (r *xhtmlRenderer) footnoteClose() {
 			break
 		}
 	}
-	id := int(phpFootnoteCounter.Add(1))
+	var id int
+	if r.useGlobalFootnoteCounter {
+		id = int(phpFootnoteCounter.Add(1))
+	} else {
+		r.footnoteCounter++
+		id = r.footnoteCounter
+	}
 	if r.cfg.FootnoteStart > 0 {
 		id = r.cfg.FootnoteStart + len(r.footnotes)
 	}

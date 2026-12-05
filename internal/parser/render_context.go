@@ -120,11 +120,25 @@ func (p *Parser) Render(ctx context.Context, rc wiki.RenderContext, text string)
 	if p.mediaExists != nil {
 		cfg.MediaExists = p.mediaExists
 	}
-	cfg.FootnoteStart = p.footnoteStart
+	// An explicit SetFootnoteStart(n>0) pins the first ID; otherwise keep the
+	// value from Config so callers configuring Config directly are not
+	// silently overwritten with the zero value (contextFromWiki builds a
+	// fresh Config and does not know about p.cfg.FootnoteStart).
+	if p.footnoteStart != 0 {
+		cfg.FootnoteStart = p.footnoteStart
+	} else {
+		cfg.FootnoteStart = p.cfg.FootnoteStart
+	}
+	// The INFO plugin reads plugin.info.txt files from this directory at
+	// render time. RenderContext does not carry it, so inherit the configured
+	// value. Production callers must inject it via Config.PluginDir.
+	if p.cfg.PluginDir != "" {
+		cfg.PluginDir = p.cfg.PluginDir
+	}
 
 	// Render the body without a TOC first; the TOC is assembled afterwards
 	// from the collected metadata (and prepended to Body exactly once).
-	body, info := renderWithConfig(cfg, text, rc)
+	body, info := renderWithConfig(cfg, text, rc, false)
 
 	page := wiki.RenderedPage{
 		TOC:                buildTOC(info.TOC, rc),
@@ -229,9 +243,10 @@ func (p *Parser) SetMediaExists(fn func(string) bool) {
 	p.cfg.MediaExists = fn
 }
 
-// SetFootnoteStart pins the first footnote ID. PHP's static counter continues
-// across renders in one process; callers rendering independent documents can
-// reset it with SetFootnoteStart(0).
+// SetFootnoteStart pins the first footnote ID for subsequent Render calls.
+// Render normally numbers footnotes from 1 per request; a positive value
+// overrides that. A zero value clears the override and falls back to the
+// Config.FootnoteStart (or 1) for each request.
 func (p *Parser) SetFootnoteStart(n int) { p.footnoteStart = n }
 
 // pageExistsFromStore adapts a wiki.Store to wiki.PageExistsFunc.

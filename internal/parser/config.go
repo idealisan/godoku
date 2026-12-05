@@ -49,7 +49,9 @@ type Config struct {
 	PageExists wiki.PageExistsFunc
 	// MediaExists resolves media ID existence for non-image media links.
 	MediaExists func(string) bool
-	// FootnoteStart pins the first footnote ID (PHP static counter emulation).
+	// FootnoteStart pins the first footnote ID. Render numbers footnotes from
+	// 1 per request unless this is set to a positive value. RenderText (the
+	// golden-fixture path) uses the process-wide PHP static counter instead.
 	FootnoteStart int
 	// FeedFetch overrides the live feed fetcher. It receives the feed URL and
 	// returns the raw feed bytes. Nil uses the default live HTTP fetch.
@@ -57,7 +59,10 @@ type Config struct {
 	FeedFetch func(url string) ([]byte, error)
 	// PluginDir points at DokuWiki's lib/plugins directory. It is used by the
 	// ~~INFO:…~~ syntax plugin to list installed plugins from their
-	// plugin.info.txt files. Nil/empty means no plugin data is available.
+	// plugin.info.txt files. Nil/empty means no plugin data is available and
+	// PHP's "no info about …" fallback is emitted. Production callers must
+	// inject this path: it is not derivable from wiki.RenderContext. Render
+	// inherits the configured value automatically.
 	PluginDir string
 	// TOPTocLevel/MaxTocLevel/TocMinHeads mirror the PHP TOC thresholds.
 	TOPTocLevel int

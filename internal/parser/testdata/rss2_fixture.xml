@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+<title>Example News</title>
+<link>https://example.com/news</link>
+<description>Fixed RSS 2.0 feed for parser parity tests</description>
+<item>
+<title>RSS 2.0 First Entry</title>
+<link>https://example.com/news/first</link>
+<description>First summary</description>
+<author>author@example.com</author>
+<pubDate>Wed, 04 Dec 2026 11:00:00 +0000</pubDate>
+</item>
+<item>
+<title>RSS 2.0 Second Entry</title>
+<link>https://example.com/news/second</link>
+<description>Second summary</description>
+<author>author@example.com</author>
+<pubDate>Wed, 04 Dec 2026 07:00:00 +0000</pubDate>
+</item>
+<item>
+<title>RSS 2.0 Third Entry</title>
+<link>https://example.com/news/third</link>
+<description>Third summary</description>
+<author>author@example.com</author>
+<pubDate>Wed, 03 Dec 2026 23:00:00 +0000</pubDate>
+</item>
+</channel>
+</rss>

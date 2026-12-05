@@ -36,6 +36,10 @@ the PHP generator's file ordering.
   entities, typographic quotes/dashes, acronym replacements, multiply
   entities, and smileys from `conf/smileys.conf`.
 - `{{rss>URL …}}` feed aggregation with the PHP output shape (fixture 09).
+  RSS 2.0 (`<rss><channel><item>`), RSS 1.0/RDF (`<rdf:RDF><item>`) and Atom
+  (`<feed><entry>`) are all parsed; the RSS 2.0 output is asserted byte-for-byte
+  against a PHP-generated golden (`rss2_golden.html`). Failure text follows
+  `$lang['rssfailed']`.
 - cleanID and idfilter with configurable separator/slash/deaccent/fnencode.
 
 ## Remaining gaps
@@ -47,9 +51,10 @@ the PHP generator's file ordering.
 2. **Markdown syntax flavour** — only the default DokuWiki (`dw`) flavour is
    implemented. `md`, `dw+md`, `md+dw` GFM modes are out of scope.
 3. **Plugin syntax modes** — custom syntax plugins are not supported.
-4. **Dynamic external RSS content** — `{{rss>URL …}}` rendering is compatible
-   with PHP for captured content; live fetching of remote feeds is not
-   implemented (the renderer uses cached/prepared feed data).
+4. **Dynamic external RSS content** — feed parsing and rendering are compatible
+   with PHP for RSS 2.0, RDF and Atom; live fetching uses a plain HTTP client
+   (no SimplePie caching/feed-discovery). Callers can inject Config.FeedFetch
+   for deterministic data.
 5. **Full GeSHi language coverage for exotic languages** — the bundled common
    languages used by the golden fixtures are supported; rare GeSHi languages
    with unusual lexer rules may differ.
