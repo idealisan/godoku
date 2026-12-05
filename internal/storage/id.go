@@ -184,7 +184,7 @@ func isCaseIgnorable(r rune) bool {
 	// marks and a few apostrophes. libmbfl skips these when looking
 	// backwards for the cased character that precedes a sigma.
 	if r == '\'' || r == '\u00AD' || r == '\u2019' || r == '\u05F3' || r == '\u05F4' ||
-		r == ':' || r == '.' {
+		r == ':' || r == '.' || r == '\uFF1A' || r == '\uFF0E' || r == '\u00B7' {
 		return true
 	}
 	return unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf, unicode.Lm, unicode.Sk)

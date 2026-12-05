@@ -141,9 +141,11 @@ func TestRevisionMonotonicAndIP(t *testing.T) {
 	if len(revs) != 2 {
 		t.Fatalf("ListRevisions count = %d, want 2", len(revs))
 	}
+	// PHP getRevisions() returns newest-first; the API layer consumes this
+	// order directly, so lock it down here (D#4).
 	for i := 1; i < len(revs); i++ {
 		if revs[i-1].Rev <= revs[i].Rev {
-			t.Errorf("revisions not descending at %d: %+v", i, revs)
+			t.Errorf("revisions not newest-first at %d: %+v", i, revs)
 		}
 	}
 	if revs[0].IP != "192.0.2.1" {

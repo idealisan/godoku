@@ -96,23 +96,9 @@ func ReleaseLock(path string) error {
 
 // AcquireLockWithConfig is AcquireLock with explicit ID configuration.
 func AcquireLockWithConfig(dataDir string, id PageID, cfg IDConfig) (path string, ok bool, err error) {
-	path, err = LockPath(dataDir, id)
+	path, err = LockPathWithConfig(dataDir, id, cfg)
 	if err != nil {
 		return "", false, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return "", false, err
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		if os.IsExist(err) {
-			return path, false, nil
-		}
-		return "", false, err
-	}
-	if err := f.Close(); err != nil {
-		return path, false, err
-	}
-	_ = cfg
-	return path, true, nil
+	return AcquireLockAt(path)
 }

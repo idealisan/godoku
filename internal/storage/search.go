@@ -34,6 +34,36 @@ var searchStopwords = map[string]bool{
 // tokenLower is PHP's Utf8\PhpString::strtolower (case folding via mbstring).
 var tokenLower = cases.Lower(language.Und)
 
+// pcreFoldLower maps r to the canonical rune PCRE uses for case-insensitive
+// (/iu) matching. Go's cases.Lower(Und) folds Σ to σ but leaves ς separate,
+// while PCRE treats σ, Σ and ς as the same character. Conversely PCRE's /iu
+// does not equate the Turkish dotted İ (U+0130) with ASCII i or I, whereas
+// Unicode full lowercase expands İ into "i" plus a combining dot. We keep
+// İ unmapped here so it only matches itself.
+func pcreFoldLower(r rune) rune {
+	switch r {
+	case 'Σ', 'ς':
+		return 'σ'
+	case 'İ':
+		return 'İ'
+	default:
+		return unicode.ToLower(r)
+	}
+}
+
+// isAsianTerm reports whether term contains any character treated as a word
+// by PHP's dokuwiki\Utf8\Asian::isAsianWords(). FulltextSearch::
+// snippetRePreprocess() deliberately omits \pL word boundaries for such
+// terms, so a CJK term must match inside a run of Latin letters too.
+func isAsianTerm(term string) bool {
+	for _, r := range term {
+		if isAsianRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
 // unicodeLetter reports whether r is a Unicode letter (\pL in PCRE).
 func unicodeLetter(r rune) bool {
 	return unicode.IsLetter(r)
@@ -64,9 +94,13 @@ func searchStripSpecials(s string) string {
 // adjustment for Asian lead bytes. For ASCII this is len(token).
 func tokenLength(token string) int {
 	n := len(token)
-	for _, r := range token {
-		if r >= 0xE2 && r <= 0xEF {
-			n += int(r) - 0xE1
+	for i := 0; i < len(token); i++ {
+		b := token[i]
+		// PHP's Tokenizer::tokenLength() inspects UTF-8 lead bytes and adds
+		// the lower three bits as a length correction. Iterate bytes here,
+		// not runes, so multi-byte characters are counted exactly like PHP.
+		if b >= 0xE2 && b <= 0xEF {
+			n += int(b) - 0xE1
 		}
 	}
 	return n
@@ -513,7 +547,10 @@ func buildSnippet(text string, highlight []string) string {
 	findAllMatches := func() []matchInfo {
 		var matches []matchInfo
 		for ti, term := range terms {
-			tl := []rune(strings.ToLower(term))
+			tl := []rune(term)
+			for i, r := range tl {
+				tl[i] = pcreFoldLower(r)
+			}
 			leadStar := len(tl) > 0 && tl[0] == '*'
 			trailStar := len(tl) > 0 && tl[len(tl)-1] == '*'
 			if leadStar {
@@ -525,9 +562,10 @@ func buildSnippet(text string, highlight []string) string {
 			if len(tl) == 0 {
 				continue
 			}
+			noBoundary := isAsianTerm(term)
 			lowerRunes := make([]rune, lenRunes)
 			for i, r := range runes {
-				lowerRunes[i] = unicode.ToLower(r)
+				lowerRunes[i] = pcreFoldLower(r)
 			}
 			for pos := 0; pos+len(tl) <= lenRunes; pos++ {
 				ok := true
@@ -540,10 +578,10 @@ func buildSnippet(text string, highlight []string) string {
 				if !ok {
 					continue
 				}
-				if !leadStar && pos > 0 && unicodeLetter(runes[pos-1]) {
+				if !noBoundary && !leadStar && pos > 0 && unicodeLetter(runes[pos-1]) {
 					continue
 				}
-				if !trailStar && pos+len(tl) < lenRunes && unicodeLetter(runes[pos+len(tl)]) {
+				if !noBoundary && !trailStar && pos+len(tl) < lenRunes && unicodeLetter(runes[pos+len(tl)]) {
 					continue
 				}
 				matches = append(matches, matchInfo{pos, pos + len(tl), ti})
@@ -675,13 +713,12 @@ func buildSnippet(text string, highlight []string) string {
 }
 
 // findMatchesInString returns byte offsets into s of all case-insensitive
-// matches of terms with Unicode-letter boundaries, mirroring PHP's
-// (?<!\pL)term(?!\pL) with mb_strtolower() case folding.
+// matches of terms with PHP-style boundaries. PCRE /iu folds σ/Σ/ς together
+// and treats İ as distinct; Asian terms have no \pL boundaries at all.
 //
-// Matching happens on runes so that multi-byte characters are never split:
-// lowercasing can change a rune's UTF-8 length (e.g. "İ" becomes "i" plus a
-// combining dot), so byte offsets from a lowercased copy cannot be used to
-// slice the original string. We keep a rune-index map back into s instead.
+// Matching happens on runes so that multi-byte characters are never split;
+// every folded rune maps to exactly one original rune, and we keep a
+// rune-index map back into s to slice the original bytes safely.
 func findMatchesInString(s string, terms []string) [][2]int {
 	type match struct{ start, end int }
 	var matches []match
@@ -700,9 +737,10 @@ func findMatchesInString(s string, terms []string) [][2]int {
 	off := 0
 	for _, r := range origRunes {
 		after := off + utf8.RuneLen(r)
-		for _, lr := range []rune(tokenLower.String(string(r))) {
-			folded = append(folded, foldedRune{lr, off, after})
-		}
+		// PCRE /iu folds σ/Σ/ς to one rune and keeps İ distinct; a single
+		// folded rune maps to exactly one original rune, so byte offsets
+		// stay unambiguous.
+		folded = append(folded, foldedRune{pcreFoldLower(r), off, after})
 		off = after
 	}
 	lowerRunes := make([]rune, len(folded))
@@ -711,10 +749,14 @@ func findMatchesInString(s string, terms []string) [][2]int {
 	}
 
 	for _, term := range terms {
-		tl := []rune(tokenLower.String(strings.Trim(term, "*")))
+		tl := []rune(strings.Trim(term, "*"))
+		for i, r := range tl {
+			tl[i] = pcreFoldLower(r)
+		}
 		if len(tl) == 0 {
 			continue
 		}
+		noBoundary := isAsianTerm(term)
 		for pos := 0; pos+len(tl) <= len(lowerRunes); pos++ {
 			ok := true
 			for j, ch := range tl {
@@ -726,10 +768,10 @@ func findMatchesInString(s string, terms []string) [][2]int {
 			if !ok {
 				continue
 			}
-			if pos > 0 && unicodeLetter(lowerRunes[pos-1]) {
+			if !noBoundary && pos > 0 && unicodeLetter(lowerRunes[pos-1]) {
 				continue
 			}
-			if pos+len(tl) < len(lowerRunes) && unicodeLetter(lowerRunes[pos+len(tl)]) {
+			if !noBoundary && pos+len(tl) < len(lowerRunes) && unicodeLetter(lowerRunes[pos+len(tl)]) {
 				continue
 			}
 			start := folded[pos].byteAt

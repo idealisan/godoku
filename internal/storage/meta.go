@@ -58,11 +58,8 @@ func metaFromPHP(root PHPValue) MetaData {
 
 	last := cur.Get("last_change")
 	m.Summary = last.Get("sum").AsString()
-	if rev := last.Get("date").AsInt(); rev != 0 {
-		m.Revision = rev
-	} else {
-		m.Revision = last.Get("timestamp").AsInt()
-	}
+	// PHP's last_change has a "date" key (9 keys, no "timestamp").
+	m.Revision = last.Get("date").AsInt()
 	return m
 }
 
