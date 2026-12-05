@@ -241,7 +241,7 @@ func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit 
 	}
 
 	// --- update metadata -------------------------------------------------
-	if err := s.updatePageMeta(cleaned, entry, changeType, exists, timestamp); err != nil {
+	if err := s.updatePageMeta(ctx, cleaned, entry, changeType, exists, timestamp); err != nil {
 		return err
 	}
 
@@ -986,7 +986,10 @@ func readChangesAt(path string) ([]ChangesEntry, error) {
 // updatePageMeta mirrors PageFile::updateMetadata(): it writes the persistent
 // creation date/creator and the full last_change entry to both the current
 // and persistent arrays, preserving the key order of p_set_metadata().
-func (s *Store) updatePageMeta(id wiki.PageID, entry ChangesEntry, changeType string, existed bool, timestamp int64) error {
+func (s *Store) updatePageMeta(ctx context.Context, id wiki.PageID, entry ChangesEntry, changeType string, existed bool, timestamp int64) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	path, err := s.metaPath(id, ".meta")
 	if err != nil {
 		return err
@@ -1041,14 +1044,21 @@ func (s *Store) updatePageMeta(id wiki.PageID, entry ChangesEntry, changeType st
 		// p_purge_metadata empties every non-persistent field.
 		cur = purgeCurrent(cur)
 	} else {
-		// Rebuild the persistent array in PHP's key order. PHP only keeps
-		// date.created there; date.modified belongs to the current array.
+		// Rebuild the persistent array in PHP's key order. PHP mirrors
+		// both date.created and date.modified into persistent (p_set_metadata
+		// merges the protected "date" sub-array into both scopes).
 		persDate := pers.Get("date")
 		created := persDate.Get("created")
+		modified := persDate.Get("modified")
 		newPers := PHPValue{Type: 'a'}
-		if created.Type == 'i' {
+		if created.Type == 'i' || modified.Type == 'i' {
 			d := PHPValue{Type: 'a'}
-			d = phpArraySet(d, phpString("created"), created)
+			if created.Type == 'i' {
+				d = phpArraySet(d, phpString("created"), created)
+			}
+			if modified.Type == 'i' {
+				d = phpArraySet(d, phpString("modified"), modified)
+			}
 			newPers = phpArraySet(newPers, phpString("date"), d)
 		}
 		if u := pers.Get("user"); u.Type == 's' {
@@ -1061,12 +1071,12 @@ func (s *Store) updatePageMeta(id wiki.PageID, entry ChangesEntry, changeType st
 		} else {
 			newPers = phpArraySet(newPers, phpString("creator"), phpString(""))
 		}
-		newPers = phpArraySet(newPers, phpString("last_change"), pageLastChangeValue(entry))
+		newPers = phpArraySet(newPers, phpString("last_change"), lastChangeValue(entry))
 		pers = newPers
 
 		// Render the file-backed metadata fields PHP adds on the next view:
 		// title, TOC, abstract, relation and internal.
-		text, _ := s.ReadPage(context.Background(), id, 0)
+		text, _ := s.ReadPage(ctx, id, 0)
 		rm := renderMeta(string(id), text, func(target string) bool {
 			exists, err := s.pageExists(wiki.PageID(target), 0)
 			return err == nil && exists
@@ -1093,7 +1103,7 @@ func (s *Store) updatePageMeta(id wiki.PageID, entry ChangesEntry, changeType st
 		newCur = phpArraySet(newCur, phpString("description"), desc)
 		newCur = phpArraySet(newCur, phpString("relation"), rm.Relation)
 		newCur = phpArraySet(newCur, phpString("internal"), rm.Internal)
-		newCur = phpArraySet(newCur, phpString("last_change"), pageLastChangeValue(entry))
+		newCur = phpArraySet(newCur, phpString("last_change"), lastChangeValue(entry))
 		cur = newCur
 	}
 
@@ -1119,7 +1129,9 @@ func setDateField(v PHPValue, key string, value int64, modifiedAfter bool) PHPVa
 	return phpArraySet(v, phpString("date"), date)
 }
 
-// lastChangeValue builds the 10-key array DokuWiki stores in last_change.
+// lastChangeValue builds the 9-key array DokuWiki stores in last_change.
+// From the reference PHP, addLogEntry() normalises the log entry and drops
+// any transient "timestamp" key before updateMetadata() writes it.
 func lastChangeValue(e ChangesEntry) PHPValue {
 	v := PHPValue{Type: 'a'}
 	for _, k := range []string{"date", "ip", "type", "id", "user", "sum", "extra", "sizechange"} {
@@ -1139,20 +1151,6 @@ func lastChangeValue(e ChangesEntry) PHPValue {
 	}
 	v = phpArrayAdd(v, phpString("mode"), phpString("page"))
 	return v
-}
-
-// pageLastChangeValue is the 10-key variant written by PageFile::updateMetadata
-// in the reference checkout (it includes a redundant "timestamp" key).
-func pageLastChangeValue(e ChangesEntry) PHPValue {
-	v := lastChangeValue(e)
-	out := PHPValue{Type: 'a'}
-	for i, k := range v.Keys {
-		out = phpArrayAdd(out, k, v.Vals[i])
-		if k.Type == 's' && k.Str == "sizechange" {
-			out = phpArrayAdd(out, phpString("timestamp"), phpInt(e.Date))
-		}
-	}
-	return out
 }
 
 func purgeCurrent(v PHPValue) PHPValue {
