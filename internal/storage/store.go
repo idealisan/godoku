@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/idealisan/godoku/internal/wiki"
@@ -26,6 +27,19 @@ import (
 type Store struct {
 	dataDir string
 	cfg     IDConfig
+
+	// pageLocks serializes writes to the same page. PHP allocates revisions,
+	// archives the previous page and appends the changelog in one critical
+	// section; without this mutex concurrent writers could read the same
+	// "latest" revision, produce duplicate timestamps and overwrite each
+	// other's attic files.
+	pageLocks sync.Map // map[wiki.PageID]*sync.Mutex
+}
+
+// pageLock returns the per-page mutex used to serialize a page's writes.
+func (s *Store) pageLock(id wiki.PageID) *sync.Mutex {
+	mu, _ := s.pageLocks.LoadOrStore(id, &sync.Mutex{})
+	return mu.(*sync.Mutex)
 }
 
 var _ wiki.Store = (*Store)(nil)
@@ -60,7 +74,25 @@ func NewStoreWithConfig(dataDir string, cfg IDConfig) (*Store, error) {
 // DataDir returns the configured data directory.
 func (s *Store) DataDir() string { return s.dataDir }
 
+// maxPageFileNameBytes is the largest encoded page filename we accept. POSIX
+// NAME_MAX is 255 bytes; the encoded filename carries a ".txt" suffix (and
+// attic/changelog files add more), so keep a safety margin. An ID whose file
+// name would exceed this limit is treated as a missing page instead of being
+// passed to the OS, which would fail with ENAMETOOLONG and surface as a 500.
+const maxPageFileNameBytes = 200
+
 func (s *Store) pagePath(id wiki.PageID) (string, error) {
+	rel, err := PagePath(string(id), s.cfg)
+	if err != nil {
+		return "", err
+	}
+	// Check every path segment: any component longer than NAME_MAX makes all
+	// file operations on this page fail with ENAMETOOLONG.
+	for _, seg := range strings.Split(rel, "/") {
+		if len(seg) > maxPageFileNameBytes {
+			return "", fmt.Errorf("page %s: %w", id, errNotFound)
+		}
+	}
 	return ResolvePagePathWithConfig(s.dataDir, string(id), s.cfg)
 }
 
@@ -129,6 +161,10 @@ func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit 
 	if err != nil {
 		return err
 	}
+
+	mu := s.pageLock(cleaned)
+	mu.Lock()
+	defer mu.Unlock()
 
 	// Determine change type the way PageFile::saveWikiText() does.
 	exists, err := s.pageExists(cleaned, 0)
@@ -267,6 +303,10 @@ func (s *Store) PageExists(ctx context.Context, id wiki.PageID, rev int64) (bool
 func (s *Store) pageExists(id wiki.PageID, rev int64) (bool, error) {
 	path, err := s.pagePath(id)
 	if err != nil {
+		// An over-long ID is treated as missing, not as an I/O failure.
+		if errors.Is(err, errNotFound) {
+			return false, nil
+		}
 		return false, err
 	}
 	if rev != 0 {
