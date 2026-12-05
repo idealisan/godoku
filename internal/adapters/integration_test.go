@@ -457,6 +457,24 @@ func TestRenderMediaExistsFromStore(t *testing.T) {
 	}
 }
 
+// TestRenderLinkonlyMediaSizeFromStore verifies that production linkonly media
+// links get their PHP-style "(7.7 KB)" title suffix from wiki.Store.MediaInfo
+// (E2E-A F1). The parser's hardcoded golden size fallback is disabled once a
+// resolver is injected, so without this wiring the suffix would disappear.
+func TestRenderLinkonlyMediaSizeFromStore(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+	rc := cfg.RenderContext("wiki:media_test")
+	page, err := srv.Renderer.Render(context.Background(), rc, "{{wiki:dokuwiki-128.png?linkonly}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// PHP filesize_h(7925) = 7.7 KB (non-breaking space before the unit).
+	if !strings.Contains(page.Body, "wiki:dokuwiki-128.png (7.7\u00a0KB)") {
+		t.Errorf("linkonly media link missing store-derived size: %s", page.Body)
+	}
+}
+
 // TestRenderInfoPluginsFromConfig verifies that site.Config.PluginDir reaches
 // the parser in production, so ~~INFO:syntaxplugins~~ lists real plugin
 // metadata instead of a hardcoded snapshot (audit A/F4).
@@ -477,6 +495,28 @@ func TestRenderInfoPluginsFromConfig(t *testing.T) {
 	}
 	if !strings.Contains(page.Body, "https://www.dokuwiki.org/plugin:info") {
 		t.Errorf("INFO plugin output missing plugin URL: %s", page.Body)
+	}
+}
+
+// TestRenderInfoPluginsDefaultAssetsDir verifies that the default startup
+// (`-assets <dokuwiki-root>`, with no -plugins flag) finds the real plugin
+// tree under <root>/lib/plugins. The E2E audit (F2) showed an empty <ul></ul>
+// before this fix because PluginDirPath() looked in <root>/plugins.
+func TestRenderInfoPluginsDefaultAssetsDir(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.PluginDir = "" // explicit override must not be required
+	cfg.AssetsDir = filepath.Join("testdata", "assetsroot")
+	srv := serve(t, cfg)
+	rc := cfg.RenderContext("wiki:info_test")
+	page, err := srv.Renderer.Render(context.Background(), rc, "~~INFO:syntaxplugins~~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(page.Body, "no info about syntaxplugins") {
+		t.Fatalf("default plugin dir was not found: %s", page.Body)
+	}
+	if !strings.Contains(page.Body, "Info Plugin") {
+		t.Errorf("INFO plugin output missing installed plugin: %s", page.Body)
 	}
 }
 

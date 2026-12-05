@@ -100,13 +100,23 @@ go run ./cmd/godoku \
 - 端到端测试经 cmd 的 mux 发 Web + XML-RPC/JSON-RPC 请求，逐字节比对 golden，
   覆盖 putPage 后的 meta/changelog、版本历史顺序、admin createUser、REMOTE_USER
   登录页面、fetch.php 资源引用与 clean URL。
-- 本轮修复生产接线：MediaExists 由 store 注入、PluginDir 贯穿 site/adapters/CLI、
-  脚注每请求从 1 开始；新增端到端测试覆盖真实媒体链接、INFO 插件列表与脚注重置。
+- 本轮修复生产接线：MediaExists 与 MediaSize 由 store 注入、`~~INFO:syntaxplugins~~`
+  默认从 `<assets>/lib/plugins` 读取真实插件列表（`PluginDirPath()` 同时接受
+  `-assets <root>` 与 `-assets <root>/lib`）、脚注每请求从 1 开始；新增端到端测试
+  覆盖真实媒体链接与大小提示、INFO 插件列表与脚注重置。
+- 资源生成端点对齐：`manifest.php` 用 `phpcompat.EncodeJSON` 输出 PHP 风格的
+  `\/` 转义（与 PHP 逐字节一致）；`taskrunner.php` 返回 PHP 的固定 42 字节 GIF
+  （与 PHP 逐字节一致）；`css.php` 解析 style.ini 的 `@ini_*` 变量、去掉 `;;`、
+  做基本空白压缩与相邻规则合并（结构更接近 PHP，但仍非逐字节一致）。
+  `detail.php` 的 `<title>`/`robots`/`keywords` 已按 PHP 详情模板对齐。
 - CI 检出 `dokuwiki/dokuwiki` 参考仓库并设置 `GODOKU_REF_ROOT`/`GODOKU_REF_DATA`，
   安装 PHP 扩展，集成测试缺数据时直接失败，不再静默跳过。
 
-**已知限制**：各层仍有未消除的字节级差距（CSS/JS 压缩为轻量实现、插件 action 仅注册表、
-全文搜索片段窗口、media 上传钩子、外部 feed 实时抓取依赖网络等），详见
+**已知限制**：各层仍有未消除的字节级差距，包括 CSS/JS 压缩非逐字节一致
+（PHP 用完整 Lessc/JSStrip，本实现为轻量近似）、登录态 usertools 与 PHP 模板仍有字节差异
+（用户显示名、图标 SVG、Log Out 链接形式）、`detail.php` 正文仍是简化模板、
+插件 action 仅注册表、全文搜索片段窗口、media 上传钩子、JSON-RPC 的
+Content-Type 尾随空格仍被接受（PHP 返回 415）、外部 feed 实时抓取依赖网络等，详见
 `docs/KNOWN_GAPS.md` 与各包内 `KNOWN_GAPS.md`。当前尚不能宣称对任意 DokuWiki 站点
 完全即插即用。
 

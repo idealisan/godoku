@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -460,6 +461,42 @@ func TestGeneratedEndpoints(t *testing.T) {
 		if got := rec.Header().Get("Content-Type"); got != mime {
 			t.Errorf("%s: Content-Type = %q, want %q", path, got, mime)
 		}
+	}
+}
+
+// TestGeneratedAssetByteParity verifies the two generated endpoints whose
+// PHP output is fully deterministic: manifest.php uses json_encode() with
+// escaped slashes, and taskrunner.php returns a fixed 42-byte transparent GIF.
+// These are the byte-level findings F5/F6 of the E2E integration audit.
+func TestGeneratedAssetByteParity(t *testing.T) {
+	h := newTestHandler(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/lib/exe/manifest.php", nil))
+	manifest := rec.Body.String()
+	// Every slash in a PHP json_encode() string must be escaped, including
+	// the MIME literal ("image\/svg+xml"), not just URLs.
+	for _, escaped := range []string{`http:\/\/`, `image\/svg+xml`} {
+		if !strings.Contains(manifest, escaped) {
+			t.Errorf("manifest.php does not escape slashes as PHP json_encode(): %s", manifest)
+		}
+	}
+	if strings.Contains(manifest, `"image/svg+xml"`) {
+		t.Errorf("manifest.php contains an unescaped slash: %s", manifest)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/lib/exe/taskrunner.php?id=x", nil))
+	// PHP taskrunner GIF: 42 bytes, GCE transparent index 0x01, image data
+	// sub-block 02 01 4c.
+	want := []byte{
+		0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00,
+		0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+		0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00,
+		0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+		0x02, 0x01, 0x4c, 0x00, 0x3b,
+	}
+	if !bytes.Equal(rec.Body.Bytes(), want) {
+		t.Errorf("taskrunner.php bytes differ from PHP golden:\ngot:  % x\nwant: % x", rec.Body.Bytes(), want)
 	}
 }
 

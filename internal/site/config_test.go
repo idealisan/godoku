@@ -1,6 +1,7 @@
 package site
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -62,6 +63,27 @@ func TestMetaDirPath(t *testing.T) {
 	cfg.MetaDir = "/custom/meta"
 	if got, want := cfg.MetaDirPath(), "/custom/meta"; got != want {
 		t.Errorf("MetaDirPath() with override = %q, want %q", got, want)
+	}
+}
+
+func TestPluginDirPath(t *testing.T) {
+	cfg := Default()
+	if got := cfg.PluginDirPath(); got != "" {
+		t.Errorf("PluginDirPath() with no assets = %q, want empty", got)
+	}
+	// The E2E default startup passes -assets <root>/lib? No: it passes the
+	// DokuWiki root. Both must resolve to <root>/lib/plugins.
+	cfg.AssetsDir = filepath.Join("some", "dokuwiki")
+	if got, want := cfg.PluginDirPath(), filepath.Join("some", "dokuwiki", "lib", "plugins"); got != want {
+		t.Errorf("PluginDirPath() with root assets = %q, want %q", got, want)
+	}
+	cfg.AssetsDir = filepath.Join("some", "dokuwiki", "lib")
+	if got, want := cfg.PluginDirPath(), filepath.Join("some", "dokuwiki", "lib", "plugins"); got != want {
+		t.Errorf("PluginDirPath() with lib assets = %q, want %q", got, want)
+	}
+	cfg.PluginDir = filepath.Join("custom", "plugins")
+	if got, want := cfg.PluginDirPath(), filepath.Join("custom", "plugins"); got != want {
+		t.Errorf("PluginDirPath() with override = %q, want %q", got, want)
 	}
 }
 
