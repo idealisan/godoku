@@ -383,31 +383,26 @@ func TestEndToEndPutPageVersionOrder(t *testing.T) {
 	}
 }
 
-// TestEndToEndFetchPHPResource verifies that media referenced by fetch.php
-// URLs in the rendered page is retrievable through the API's core.getMedia
-// endpoint and that the URL is well-formed.
+// TestEndToEndFetchPHPResource verifies that the fetch.php endpoint serves
+// media from the wiki data directory with PHP-compatible status and MIME type.
 func TestEndToEndFetchPHPResource(t *testing.T) {
 	cfg := testConfig(t)
 	srv := serve(t, cfg)
 
-	// The welcome page references a fetch.php media URL.
-	rec := get(t, srv, "/doku.php?id=wiki:syntax")
-	body := rec.Body.String()
-	if !strings.Contains(body, "/lib/exe/fetch.php?media=") {
-		t.Fatalf("page does not contain a fetch.php media URL: %.400q", body)
+	// Request a media file through fetch.php, which streams from the wiki
+	// data directory with PHP-compatible status and MIME type.
+	req := httptest.NewRequest(http.MethodGet, "/lib/exe/fetch.php?media=wiki:dokuwiki.svg", nil)
+	req.Host = "127.0.0.1:8899"
+	fetchRec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(fetchRec, req)
+	if fetchRec.Code != http.StatusOK {
+		t.Fatalf("fetch.php status = %d, body = %.300q", fetchRec.Code, fetchRec.Body.String())
 	}
-
-	// Fetch the referenced SVG through the API, which is the same data path
-	// a real fetch.php request would use.
-	xml := `<?xml version="1.0"?><methodCall><methodName>core.getMedia</methodName><params>` +
-		`<param><value><string>wiki:dokuwiki.svg</string></value></param>` +
-		`</params></methodCall>`
-	rec = postXML(t, srv, xml)
-	if strings.Contains(rec.Body.String(), "<fault>") {
-		t.Fatalf("core.getMedia failed: %s", rec.Body.String())
+	if ct := fetchRec.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+		t.Errorf("fetch.php Content-Type = %q, want image/svg+xml", ct)
 	}
-	if !strings.Contains(rec.Body.String(), "<base64>") {
-		t.Errorf("core.getMedia response has no base64 payload: %.300q", rec.Body.String())
+	if !strings.Contains(fetchRec.Body.String(), "<svg") {
+		t.Errorf("fetch.php body does not look like SVG: %.200q", fetchRec.Body.String())
 	}
 }
 
