@@ -26,6 +26,7 @@ type Parser struct {
 	cfg           Config
 	pageExists    wiki.PageExistsFunc
 	mediaExists   func(string) bool
+	mediaSize     func(string) (int64, bool)
 	footnoteStart int
 }
 

@@ -49,6 +49,11 @@ type Config struct {
 	PageExists wiki.PageExistsFunc
 	// MediaExists resolves media ID existence for non-image media links.
 	MediaExists func(string) bool
+	// MediaSize resolves a media file's size in bytes. A zero size with
+	// exists=false means "unknown". When set, mediaSize() uses this value
+	// instead of the hardcoded golden-fixture fallback, so production renders
+	// can show the same " (7.7 KB)" title suffix as PHP for linkonly media.
+	MediaSize func(id string) (size int64, exists bool)
 	// FootnoteStart pins the first footnote ID. Render numbers footnotes from
 	// 1 per request unless this is set to a positive value. RenderText (the
 	// golden-fixture path) uses the process-wide PHP static counter instead.
@@ -121,12 +126,12 @@ func defaultInterwiki() map[string]string {
 	}
 }
 
-// defaultAcronyms mirrors conf/acronyms.conf entries used by the bundled
-// wiki pages.
+// defaultAcronyms mirrors conf/acronyms.conf exactly. The PHP lexer uses this
+// table to decide which words become <abbr> elements, so extra entries (for
+// example PHP, JSON or SQL, which are not in the reference configuration)
+// would produce abbr markup the reference renderer never emits. Keep the
+// table in sync with the reference file; see TestDefaultAcronymsMatchReference.
 func defaultAcronyms() map[string]string {
-	// Mirrors conf/acronyms.conf. The full PHP table is used so that
-	// interwiki link names (which are not passed through inline parsing) and
-	// ordinary prose agree with the reference renderer.
 	return map[string]string{
 		"ACL": "Access Control List", "AFAICS": "As far as I can see",
 		"AFAIK": "As far as I know", "AFAIR": "As far as I remember",
@@ -141,14 +146,23 @@ func defaultAcronyms() map[string]string {
 		"FYI": "For your information", "GB": "Gigabyte", "GHz": "Gigahertz",
 		"GPL": "GNU General Public License", "GUI": "Graphical User Interface",
 		"HTML": "HyperText Markup Language", "IANAL": "I am not a lawyer (but)",
-		"IE": "Internet Explorer", "IP": "Internet Protocol",
-		"JSON": "JavaScript Object Notation", "OS": "Operating System",
-		"PDF": "Portable Document Format", "PHP": "PHP: Hypertext Preprocessor",
-		"RFC": "Request for Comments", "RSS": "Really Simple Syndication",
-		"SQL": "Structured Query Language", "TOC": "Table of Contents",
-		"URI": "Uniform Resource Identifier", "URL": "Uniform Resource Locator",
-		"UTF-8": "8-bit Unicode Transformation Format", "WWW": "World Wide Web",
-		"XHTML": "Extensible HyperText Markup Language",
+		"IE": "Internet Explorer", "IIRC": "If I remember correctly",
+		"IMHO": "In my humble opinion", "IMO": "In my opinion",
+		"IOW": "In other words", "IRC": "Internet Relay Chat",
+		"IRL": "In real life", "KISS": "Keep it simple stupid",
+		"LAN": "Local Area Network", "LGPL": "GNU Lesser General Public License",
+		"LOL": "Laughing out loud", "MathML": "Mathematical Markup Language",
+		"MB": "Megabyte", "MHz": "Megahertz",
+		"MSIE": "Microsoft Internet Explorer", "OMG": "Oh my God",
+		"OS": "Operating System", "OSS": "Open Source Software",
+		"OTOH": "On the other hand", "PITA": "Pain in the Ass",
+		"RFC": "Request for Comments", "ROTFL": "Rolling on the floor laughing",
+		"RTFM": "Read The Fine Manual", "spec": "specification",
+		"TIA": "Thanks in advance", "TL;DR": "Too long; didn't read",
+		"TOC": "Table of Contents", "URI": "Uniform Resource Identifier",
+		"URL": "Uniform Resource Locator", "W3C": "World Wide Web Consortium",
+		"WTF?": "What the f***", "WYSIWYG": "What You See Is What You Get",
+		"YMMV": "Your mileage may vary",
 	}
 }
 
