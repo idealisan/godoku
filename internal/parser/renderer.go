@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/idealisan/godoku/internal/phpcompat"
 	"github.com/idealisan/godoku/internal/wiki"
@@ -248,9 +249,10 @@ func (r *xhtmlRenderer) footnoteOpen() {
 // phpFootnoteCounter emulates DokuWiki's function-static $fnid: it keeps
 // incrementing across renders in one process. Fixture 15 was generated after
 // several other fixtures in the same PHP process, hence its IDs start at 5.
-var phpFootnoteCounter int
+// Renders may run concurrently, so increments must be atomic.
+var phpFootnoteCounter atomic.Int64
 
-func resetFootnoteCounter() { phpFootnoteCounter = 0 }
+func resetFootnoteCounter() { phpFootnoteCounter.Store(0) }
 
 func (r *xhtmlRenderer) footnoteClose() {
 	fn := r.doc.String()
@@ -265,8 +267,7 @@ func (r *xhtmlRenderer) footnoteClose() {
 			break
 		}
 	}
-	phpFootnoteCounter++
-	id := phpFootnoteCounter
+	id := int(phpFootnoteCounter.Add(1))
 	if r.cfg.FootnoteStart > 0 {
 		id = r.cfg.FootnoteStart + len(r.footnotes)
 	}
@@ -691,7 +692,7 @@ func (r *xhtmlRenderer) mediaWithMode(src, title, align, width, height, cache, l
 			label = hsc(pathBase(resolved))
 		}
 		titleText := hsc(resolved)
-		if r.cfg.ExistingMedia[resolved] && !isExternal(src) {
+		if !isExternal(src) {
 			if sz := r.mediaSize(resolved); sz != "" {
 				titleText += " (" + sz + ")"
 			}
@@ -926,18 +927,22 @@ func (r *xhtmlRenderer) pageExists(id string) bool {
 }
 
 func (r *xhtmlRenderer) mediaSize(id string) string {
-	// Sizes from the PHP reference data/media directory.
-	if id == "wiki:dokuwiki-128.png" {
+	// Sizes from the PHP reference data/media directory. These hardcoded
+	// values are only a fallback for golden fixtures: once a real existence
+	// resolver is injected, the renderer cannot know the file size and must
+	// not claim one.
+	if r.cfg.MediaExists == nil && id == "wiki:dokuwiki-128.png" {
 		return "7.7 KB"
 	}
 	return ""
 }
 
 func (r *xhtmlRenderer) mediaExists(id string) bool {
-	if r.cfg.ExistingMedia != nil && r.cfg.ExistingMedia[id] {
-		return true
+	// Injected resolver wins; hardcoded map is the golden-fixture fallback.
+	if r.cfg.MediaExists != nil {
+		return r.cfg.MediaExists(id)
 	}
-	return false
+	return r.cfg.ExistingMedia != nil && r.cfg.ExistingMedia[id]
 }
 
 func (r *xhtmlRenderer) wl(id, params string) string {

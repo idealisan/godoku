@@ -55,6 +55,10 @@ type Config struct {
 	// returns the raw feed bytes. Nil uses the default live HTTP fetch.
 	// Golden tests use this to feed deterministic local fixtures.
 	FeedFetch func(url string) ([]byte, error)
+	// PluginDir points at DokuWiki's lib/plugins directory. It is used by the
+	// ~~INFO:…~~ syntax plugin to list installed plugins from their
+	// plugin.info.txt files. Nil/empty means no plugin data is available.
+	PluginDir string
 	// TOPTocLevel/MaxTocLevel/TocMinHeads mirror the PHP TOC thresholds.
 	TOPTocLevel int
 	MaxTocLevel int
