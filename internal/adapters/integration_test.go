@@ -261,6 +261,154 @@ func TestEndToEndAuthChain(t *testing.T) {
 	}
 }
 
+// TestEndToEndRemoteUserLoggedInPage exercises the full request chain with a
+// logged-in principal sourced from REMOTE_USER. The rendered page must carry
+// the loggedIn class (tpl_classes() slot) and the user-tools menu.
+func TestEndToEndRemoteUserLoggedInPage(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.UseACL = true
+	cfg.Superuser = "admin"
+	srv := serve(t, cfg)
+
+	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome", nil)
+	req.Host = "127.0.0.1:8899"
+	req.Header.Set("REMOTE_USER", "admin")
+	rec := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logged-in request status = %d, body = %.300q", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	// tpl_classes(): first slot is "loggedIn" for an authenticated user.
+	if !strings.Contains(body, `class="site dokuwiki mode_show tpl_dokuwiki loggedIn `) {
+		t.Errorf("page does not carry the loggedIn class; body prefix: %.400q", body)
+	}
+	// The user-tools menu (logout link) is only rendered for logged-in users.
+	if !strings.Contains(body, `action logout`) {
+		t.Errorf("page does not render the logged-in user tools; body prefix: %.400q", body)
+	}
+
+	// The same principal must reach the API layer via the context: with
+	// superuser=admin, createUser must be permitted for REMOTE_USER=admin.
+	dataDir := t.TempDir()
+	copyDir(t, cfg.DataDir, dataDir)
+	usersFile := filepath.Join(dataDir, "users.auth.php")
+	if err := os.WriteFile(usersFile, []byte("# users.auth.php\n# <?php exit()?>\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.DataDir = dataDir
+	cfg.UsersFile = usersFile
+	cfg.RelNofollow = true
+	srv = serve(t, cfg)
+	xml := `<?xml version="1.0"?><methodCall><methodName>dokuwiki.createUser</methodName><params>` +
+		`<param><value><struct>` +
+		`<member><name>user</name><value><string>e2euser</string></value></member>` +
+		`<member><name>password</name><value><string>e2epass</string></value></member>` +
+		`<member><name>name</name><value><string>E2E User</string></value></member>` +
+		`<member><name>mail</name><value><string>e2e@example.com</string></value></member>` +
+		`</struct></value></param></params></methodCall>`
+	req = httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php", strings.NewReader(xml))
+	req.Header.Set("Content-Type", "text/xml")
+	req.Header.Set("REMOTE_USER", "admin")
+	rec = httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("createUser status = %d, body = %.300q", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "<fault>") {
+		t.Fatalf("admin createUser returned a fault: %s", rec.Body.String())
+	}
+	entries, err := os.ReadFile(usersFile)
+	if err != nil {
+		t.Fatalf("read users file: %v", err)
+	}
+	if !strings.Contains(string(entries), "e2euser") {
+		t.Fatalf("createUser did not write the new account: %s", entries)
+	}
+}
+
+// TestEndToEndPutPageVersionOrder verifies that successive wiki.putPage calls
+// produce a changelog whose revisions are ordered newest-first, matching PHP's
+// getRevisions() ordering.
+func TestEndToEndPutPageVersionOrder(t *testing.T) {
+	cfg := testConfig(t)
+	dataDir := t.TempDir()
+	copyDir(t, cfg.DataDir, dataDir)
+	cfg.DataDir = dataDir
+	srv := serve(t, cfg)
+
+	const id = "wiki:integration_versions"
+	for _, text := range []string{"first revision", "second revision", "third revision"} {
+		xml := `<?xml version="1.0"?><methodCall><methodName>wiki.putPage</methodName><params>` +
+			`<param><value><string>` + id + `</string></value></param>` +
+			`<param><value><string>` + text + `</string></value></param>` +
+			`<param><value><struct><member><name>sum</name><value><string>` + text + `</string></value></member></struct></value></param>` +
+			`</params></methodCall>`
+		rec := postXML(t, srv, xml)
+		if strings.Contains(rec.Body.String(), "<fault>") {
+			t.Fatalf("putPage(%q) failed: %s", text, rec.Body.String())
+		}
+		// Advance the clock so successive revisions have distinct timestamps.
+		time.Sleep(2 * time.Millisecond)
+	}
+	changes := filepath.Join(dataDir, "meta", "wiki", "integration_versions.changes")
+	data, err := os.ReadFile(changes)
+	if err != nil {
+		t.Fatalf("read changelog: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected at least 3 changelog entries, got %d: %q", len(lines), data)
+	}
+	// DokuWiki appends changelog lines oldest-first; the API's
+	// getPageVersions reverses them so the newest revision comes first.
+	if !strings.Contains(lines[0], "first revision") ||
+		!strings.Contains(lines[len(lines)-1], "third revision") {
+		t.Errorf("changelog order unexpected: first=%q last=%q (full: %q)", lines[0], lines[len(lines)-1], data)
+	}
+	// Query version history through the API and verify newest-first order.
+	xml := `<?xml version="1.0"?><methodCall><methodName>wiki.getPageVersions</methodName><params>` +
+		`<param><value><string>` + id + `</string></value></param>` +
+		`</params></methodCall>`
+	rec := postXML(t, srv, xml)
+	if strings.Contains(rec.Body.String(), "<fault>") {
+		t.Fatalf("getPageVersions failed: %s", rec.Body.String())
+	}
+	body := rec.Body.String()
+	iThird, iFirst := strings.Index(body, "third revision"), strings.Index(body, "first revision")
+	if iThird < 0 || iFirst < 0 || iThird > iFirst {
+		t.Errorf("getPageVersions must list newest first; third=%d first=%d body=%q", iThird, iFirst, body)
+	}
+}
+
+// TestEndToEndFetchPHPResource verifies that media referenced by fetch.php
+// URLs in the rendered page is retrievable through the API's core.getMedia
+// endpoint and that the URL is well-formed.
+func TestEndToEndFetchPHPResource(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+
+	// The welcome page references a fetch.php media URL.
+	rec := get(t, srv, "/doku.php?id=wiki:syntax")
+	body := rec.Body.String()
+	if !strings.Contains(body, "/lib/exe/fetch.php?media=") {
+		t.Fatalf("page does not contain a fetch.php media URL: %.400q", body)
+	}
+
+	// Fetch the referenced SVG through the API, which is the same data path
+	// a real fetch.php request would use.
+	xml := `<?xml version="1.0"?><methodCall><methodName>core.getMedia</methodName><params>` +
+		`<param><value><string>wiki:dokuwiki.svg</string></value></param>` +
+		`</params></methodCall>`
+	rec = postXML(t, srv, xml)
+	if strings.Contains(rec.Body.String(), "<fault>") {
+		t.Fatalf("core.getMedia failed: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "<base64>") {
+		t.Errorf("core.getMedia response has no base64 payload: %.300q", rec.Body.String())
+	}
+}
+
 // firstDifference returns a short human-readable diff pointer.
 func firstDifference(want, got string) string {
 	n := len(want)

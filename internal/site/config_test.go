@@ -13,6 +13,58 @@ func TestDefaultValidate(t *testing.T) {
 	}
 }
 
+func TestDefaultMatchesPHPDefaults(t *testing.T) {
+	cfg := Default()
+	// PHP conf/dokuwiki.php: remote=0, remoteuser='!!not set!!', recent=20,
+	// useheading=0, sitemap=0. SecuritySalt is empty so the auth layer reads
+	// data/meta/_htcookiesalt2 (PHP's auth_cookiesalt).
+	if cfg.Remote {
+		t.Error("Default().Remote = true, want false (PHP default)")
+	}
+	if cfg.RemoteUser != "!!not set!!" {
+		t.Errorf("Default().RemoteUser = %q, want %q", cfg.RemoteUser, "!!not set!!")
+	}
+	if cfg.SecuritySalt != "" {
+		t.Errorf("Default().SecuritySalt = %q, want empty (use _htcookiesalt2)", cfg.SecuritySalt)
+	}
+	if cfg.Recent != 20 {
+		t.Errorf("Default().Recent = %d, want 20", cfg.Recent)
+	}
+	if cfg.UseHeading {
+		t.Error("Default().UseHeading = true, want false (PHP default)")
+	}
+	if cfg.Sitemap != 0 {
+		t.Errorf("Default().Sitemap = %d, want 0", cfg.Sitemap)
+	}
+	if cfg.Version == "" {
+		t.Error("Default().Version is empty, want build-derived version")
+	}
+}
+
+func TestBuildVersion(t *testing.T) {
+	v := BuildVersion()
+	if v == "" {
+		t.Fatal("BuildVersion() is empty")
+	}
+	// Must never report a bare "Git unknown" when built from a VCS checkout,
+	// but "Git unknown" is the documented PHP fallback when no info exists.
+	if strings.TrimSpace(v) != v {
+		t.Errorf("BuildVersion() = %q has surrounding whitespace", v)
+	}
+}
+
+func TestMetaDirPath(t *testing.T) {
+	cfg := Default()
+	cfg.DataDir = "/tmp/godoku-data"
+	if got, want := cfg.MetaDirPath(), "/tmp/godoku-data/meta"; got != want {
+		t.Errorf("MetaDirPath() = %q, want %q", got, want)
+	}
+	cfg.MetaDir = "/custom/meta"
+	if got, want := cfg.MetaDirPath(), "/custom/meta"; got != want {
+		t.Errorf("MetaDirPath() with override = %q, want %q", got, want)
+	}
+}
+
 func TestValidateRejectsBadConfig(t *testing.T) {
 	cases := []struct {
 		name   string

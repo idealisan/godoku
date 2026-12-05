@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -51,9 +52,16 @@ type Config struct {
 	// Deaccent uses DokuWiki's sentinel convention: -1 = keep (deaccent=0),
 	// 0 = PHP default (deaccent=1), 1 = deaccent, 2 = romanize.
 	Deaccent int
-	// SecuritySalt is $conf['securitysalt'] (used for media tokens).
+	// SecuritySalt is $conf['securitysalt'] (used for media tokens). When
+	// empty, the auth layer reads data/meta/_htcookiesalt2 (PHP's
+	// auth_cookiesalt(false, true)); the empty default lets that file win.
 	SecuritySalt string
-	// Remote enables the XML-RPC / JSON-RPC endpoints.
+	// MetaDir is the DokuWiki data/meta directory. Passing it to the auth
+	// layer makes cookie encryption byte-compatible with PHP by reading
+	// _htcookiesalt2 from the real data directory.
+	MetaDir string
+	// Remote enables the XML-RPC / JSON-RPC endpoints. PHP's default is 0
+	// ($conf['remote']); callers must opt in with -remote.
 	Remote bool
 	// RemoteUser is $conf['remoteuser'] (comma separated user/group list;
 	// PHP's default "!!not set!!" disables remote access).
@@ -91,6 +99,16 @@ type Config struct {
 	Sidebar string
 	// RelNofollow mirrors $conf['relnofollow'].
 	RelNofollow bool
+	// Recent mirrors $conf['recent']: number of recent changes shown by the
+	// web UI and returned by the API's recent methods (PHP default 20).
+	Recent int
+	// UseHeading mirrors $conf['useheading']: use a page's first heading as
+	// its display name (PHP default 0).
+	UseHeading bool
+	// Sitemap mirrors $conf['sitemap']: generation interval in days for a
+	// Google sitemap (PHP default 0 = disabled). When 0 the sitemap action's
+	// link omits rel="nofollow" on the start page, matching PHP.
+	Sitemap int
 	// TCSSeed / TJQuerySeed override the CSS/JS cache seeds in templates.
 	// Empty means derived from the assets (PHP default).
 	TCSSeed     string
@@ -107,13 +125,50 @@ type UserInfo struct {
 	Groups []string
 }
 
+// BuildVersion returns the DokuWiki-style version string derived from Go's
+// build information. It mirrors getVersionData(): when built from a VCS
+// checkout, use the revision and commit date; otherwise report the module
+// version (or "Git unknown" when neither is available, like PHP's fallback).
+func BuildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if ok {
+		vcsRev, vcsTime := "", ""
+		for _, s := range info.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				vcsRev = s.Value
+			case "vcs.time":
+				vcsTime = s.Value
+			}
+		}
+		if vcsRev != "" {
+			rev := vcsRev
+			if len(rev) > 7 {
+				rev = rev[:7]
+			}
+			date := vcsTime
+			if len(date) > 10 {
+				date = date[:10]
+			}
+			if date != "" {
+				return "Git " + date + " (" + rev + ")"
+			}
+			return "Git (" + rev + ")"
+		}
+		if info.Main.Version != "" && info.Main.Version != "(devel)" {
+			return "Release " + info.Main.Version
+		}
+	}
+	return "Git unknown"
+}
+
 // Default returns a Config populated with DokuWiki's default values.
 func Default() Config {
 	return Config{
 		BaseURL:         "/",
 		SiteURL:         "http://localhost:8080/",
 		Title:           "DokuWiki",
-		Version:         "Git unknown",
+		Version:         BuildVersion(),
 		Lang:            "en",
 		Direction:       "ltr",
 		Template:        "dokuwiki",
@@ -124,15 +179,19 @@ func Default() Config {
 		MaxSectionLevel: 3,
 		FNEncode:        "url",
 		Deaccent:        0,
-		SecuritySalt:    "godoku",
-		Remote:          true,
-		RemoteUser:      "!!not set!!",
-		Superuser:       "!!not set!!",
-		Manager:         "!!not set!!",
-		Passcrypt:       "bcrypt",
-		DefaultGroup:    "user",
-		Sidebar:         "sidebar",
-		RelNofollow:     true,
+		// SecuritySalt is deliberately empty so auth reads _htcookiesalt2.
+		SecuritySalt: "",
+		Remote:       false,
+		RemoteUser:   "!!not set!!",
+		Superuser:    "!!not set!!",
+		Manager:      "!!not set!!",
+		Passcrypt:    "bcrypt",
+		DefaultGroup: "user",
+		Sidebar:      "sidebar",
+		RelNofollow:  true,
+		Recent:       20,
+		UseHeading:   false,
+		Sitemap:      0,
 	}
 }
 
@@ -192,5 +251,19 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("site: deaccent must be 0, 1 or 2, got %d", c.Deaccent)
 	}
+	if c.Recent < 0 {
+		return fmt.Errorf("site: recent must not be negative")
+	}
+	if c.Sitemap < 0 {
+		return fmt.Errorf("site: sitemap must not be negative")
+	}
 	return nil
+}
+
+// MetaDirPath returns the configured meta directory, defaulting to <DataDir>/meta.
+func (c Config) MetaDirPath() string {
+	if c.MetaDir != "" {
+		return c.MetaDir
+	}
+	return filepath.Join(c.DataDir, "meta")
 }

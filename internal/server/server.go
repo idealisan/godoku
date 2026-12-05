@@ -59,6 +59,7 @@ func NewServer(cfg site.Config) (*Server, error) {
 		DefaultGroup:        cfg.DefaultGroup,
 		RememberMe:          true,
 		CookieSalt:          cfg.SecuritySalt,
+		MetaDir:             cfg.MetaDirPath(),
 		BasePath:            cfg.BaseURL,
 		AuthSecurityTimeout: 900,
 		Users:               toAuthUsers(cfg.Users),
@@ -94,6 +95,8 @@ func NewServer(cfg site.Config) (*Server, error) {
 			SMTPUser: cfg.SMTPUser, SMTPPassword: cfg.SMTPPassword,
 			SMTPTLS: cfg.SMTPTLS, Sendmail: cfg.Sendmail, From: cfg.MailFrom,
 		},
+		FeedRecent:  cfg.Recent,
+		UseHeading:  boolToInt(cfg.UseHeading),
 		TCSSeed:     cfg.TCSSeed,
 		TJQuerySeed: cfg.TJQuerySeed,
 		Now:         cfg.Now,
@@ -110,6 +113,14 @@ func NewServer(cfg site.Config) (*Server, error) {
 	apiConfig.BaseURL = cfg.BaseURL
 	apiConfig.SiteURL = cfg.SiteURL
 	apiConfig.MediaSalt = cfg.SecuritySalt
+	apiConfig.Superuser = cfg.Superuser
+	apiConfig.Recent = cfg.Recent
+	apiConfig.UseHeading = cfg.UseHeading
+	// The admin gate is evaluated per request by api.isAdmin() via
+	// wiki.Auth.IsAdmin; Config.IsAdmin is the static fallback used when no
+	// auth backend is present. With a real backend the superuser rule above
+	// is authoritative.
+	apiConfig.IsAdmin = false
 	apiServer := &api.Server{
 		Config:   apiConfig,
 		Store:    store,
@@ -128,7 +139,9 @@ func NewServer(cfg site.Config) (*Server, error) {
 	// Attach the authenticated principal to every request context so both
 	// web and API layers can use wiki.Auth.WhoAmI / CheckAccess.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		princ := a.PrincipalFromRequest(r)
+		// Restore the principal from the DokuWiki auth cookie or REMOTE_USER
+		// header, then publish it on the context for both web and API layers.
+		princ := a.RestorePrincipalFromRequest(r)
 		r = r.WithContext(auth.WithPrincipal(r.Context(), princ))
 		mux.ServeHTTP(w, r)
 	})
@@ -142,6 +155,13 @@ func NewServer(cfg site.Config) (*Server, error) {
 		API:      apiServer,
 		Site:     cfg,
 	}, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func toAuthUsers(users map[string]site.UserInfo) map[string]auth.UserInfo {
