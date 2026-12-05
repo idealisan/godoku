@@ -97,6 +97,18 @@ func verifyPassword(clear, hashed string) bool {
 		hashed = hashed[1:]
 	}
 	switch {
+	case strings.HasPrefix(hashed, "{SSHA}"):
+		// LDAP-style salted SHA-1: base64(sha1(clear+salt) || salt).
+		// PHP reads the salt as everything after the first 20 decoded
+		// bytes, so accept any salt length, not just the 4 bytes we
+		// generate. This case must precede the length-based branches
+		// (e.g. kmd5) whose lengths can overlap with SSHA hashes.
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(hashed, "{SSHA}"))
+		if err != nil || len(raw) < sha1.Size {
+			return false
+		}
+		sum := sha1.Sum([]byte(clear + string(raw[sha1.Size:])))
+		return subtle.ConstantTimeCompare(sum[:], raw[:sha1.Size]) == 1
 	case strings.HasPrefix(hashed, "$2a$"), strings.HasPrefix(hashed, "$2b$"), strings.HasPrefix(hashed, "$2y$"):
 		return bcrypt.CompareHashAndPassword([]byte(hashed), []byte(clear)) == nil
 	case strings.HasPrefix(hashed, "$apr1$"), strings.HasPrefix(hashed, "$1$"):

@@ -27,6 +27,61 @@ func TestVerifyPHPGoldenHashes(t *testing.T) {
 	}
 }
 
+// SSHA golden hashes below were produced by PHP's PassHash::hash_ssha()
+// with fixed salts, see TMP/auth-probe/fix4_auth_ssha.php. Go previously
+// failed all of these because no {SSHA} verification branch existed and
+// their length overlapped the kmd5 branch.
+func TestVerifyPHPGeneratedSSHA(t *testing.T) {
+	cases := []struct {
+		clear string
+		hash  string
+	}{
+		{"secret", "{SSHA}gVK8WC9YyFT1gMsQHTGCgT3sSv5zYWx0"},
+		{"password", "{SSHA}2D7DXcHaxkWxjlTTFhTzbi4Z/sdhYmNk"},
+		{"a", "{SSHA}6/0xBTQS8TjRlsjTnNeaLtFGTFAxMjM0"},
+	}
+	for _, tc := range cases {
+		if !verifyPassword(tc.clear, tc.hash) {
+			t.Errorf("verifyPassword(%q, %q) = false, want true (PHP-generated SSHA)", tc.clear, tc.hash)
+		}
+		if verifyPassword("wrong", tc.hash) {
+			t.Errorf("verifyPassword(%q, %q) = true, want false", "wrong", tc.hash)
+		}
+	}
+}
+
+func TestGoGeneratedSSHAHashedByPHP(t *testing.T) {
+	// cryptPassword with method "ssha" and a fixed salt must produce the
+	// exact same bytes as PHP's PassHash::hash_ssha() (verified with PHP:
+	// php -r 'require ".../PassHash.php"; echo (new dokuwiki\PassHash())->hash_ssha("secret","salt");').
+	got, err := cryptPassword("secret", PassConfig{Method: "ssha"}, "salt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{SSHA}gVK8WC9YyFT1gMsQHTGCgT3sSv5zYWx0"
+	if got != want {
+		t.Errorf("cryptPassword(ssha, fixed salt) = %q, want %q (PHP output)", got, want)
+	}
+	if !verifyPassword("secret", got) {
+		t.Errorf("verifyPassword failed on Go-generated SSHA %q", got)
+	}
+	if verifyPassword("bad", got) {
+		t.Errorf("verifyPassword accepted wrong password for %q", got)
+	}
+}
+
+func TestVerifySSHARejectsMalformed(t *testing.T) {
+	for _, h := range []string{
+		"{SSHA}",              // no payload
+		"{SSHA}!!!!",          // not base64
+		"{SSHA}" + "c2VjcmV0", // decodes to <20 bytes
+	} {
+		if verifyPassword("secret", h) {
+			t.Errorf("verifyPassword accepted malformed SSHA %q", h)
+		}
+	}
+}
+
 func TestHashAPR1FixedSalt(t *testing.T) {
 	if got := hashAPR1("secret", "salt", "apr1"); got != "$apr1$salt$VEpBc9VHGUKwI9.yg13Iu0" {
 		t.Errorf("hashAPR1 = %q", got)
