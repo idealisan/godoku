@@ -70,6 +70,14 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
 7. **Pattern matching.** `listMedia` compiles PCRE-style `/pattern/flags`
    patterns with Go's `regexp` (`i`, `m`, `s`, `U`, `u`); invalid patterns are
    treated as "no match", exactly like PHP's `@preg_match()`.
+ 8. **Recent changes order.** `core.getRecentPageChanges` and
+    `wiki.getRecentChanges` emit entries oldest-first, like PHP's
+    `getRecentsSince()` (`array_reverse($recent)`). This is distinct from
+    `wiki.getPageVersions`, which is newest-first.
+ 9. **Media depth.** `core.listMedia` applies PHP's `search()` directory
+    depth rule: files in the requested namespace are always included, deeper
+    files require every ancestor directory to be below the depth limit
+    (depth=1 in the root namespace returns an empty list).
 
 ## Audit B+D API fixes
 
@@ -90,6 +98,17 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
 - D-3: `getPageHTML` drops TOC and section-edit buttons, keeps EDIT comments,
   and renumbers footnotes from 1.
 - D-6: `getPagelist(ns='', depth=0)` reads `data/index/page.idx`.
+
+## E2E-B API fixes
+
+- E2E-B #2: recent changes are emitted oldest-first, matching PHP's
+  `getRecentsSince()` (`array_reverse($recent)`). Verified against a real PHP
+  capture with multiple pages and timestamp filters
+  (`testdata/php_recent_changes_order.json`).
+- E2E-B #1: `core.listMedia` honours PHP's `search()`/depth semantics
+  (depth=1 in the root namespace returns an empty list). Verified against a
+  real PHP capture on a nested media tree
+  (`testdata/php_list_media_depth.json`).
 
 ## Remaining differences
 
