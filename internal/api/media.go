@@ -59,11 +59,18 @@ func sListMedia(ctx context.Context, args []Value) (Value, error) {
 	if len(args) > 3 {
 		withHash = args[3].phpBool()
 	}
-	ids, err := s.Store.ListMedia(ctx, cleanID(ns))
+	cleanNS := cleanID(ns)
+	ids, err := s.Store.ListMedia(ctx, ns)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
 	sort.Strings(ids)
+	// PHP's search() calls search_media() with a depth check on directories:
+	// substr_count($file, '/') >= $opts['depth'] stops recursion. Files in
+	// the requested namespace are listed regardless of depth (search_media
+	// has no depth check for files); deeper files need every ancestor
+	// directory below the limit.
+	nsColons := strings.Count(cleanNS, ":")
 	var re *regexp.Regexp
 	if pattern != "" {
 		re = compilePHPattern(pattern)
@@ -75,6 +82,25 @@ func sListMedia(ctx context.Context, args []Value) (Value, error) {
 	}
 	items := make([]Value, 0, len(ids))
 	for _, id := range ids {
+		if depth > 0 {
+			colons := strings.Count(id, ":")
+			// A file directly in the requested namespace has one extra ':'
+			// for the filename separator. An empty base namespace gets a
+			// leading '/' from search(), adding one to relative path depth.
+			inBase := colons == 0 && cleanNS == ""
+			if cleanNS != "" {
+				inBase = colons == nsColons+1
+			}
+			if !inBase {
+				required := colons
+				if cleanNS == "" {
+					required++
+				}
+				if int64(required) > depth {
+					continue
+				}
+			}
+		}
 		if re != nil && !re.MatchString(id) {
 			continue
 		}
@@ -82,15 +108,14 @@ func sListMedia(ctx context.Context, args []Value) (Value, error) {
 		if err != nil || !info.Exists {
 			continue
 		}
-		data, _ := s.Store.ReadMedia(ctx, id, 0)
 		hash := ""
 		if withHash {
+			data, _ := s.Store.ReadMedia(ctx, id, 0)
 			sum := md5.Sum(data)
 			hash = hex.EncodeToString(sum[:])
 		}
 		items = append(items, mediaValue(id, 0, info, hash, ""))
 	}
-	_ = depth
 	return Array(items...), nil
 }
 

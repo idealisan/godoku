@@ -630,6 +630,12 @@ func sGetRecentPageChanges(ctx context.Context, args []Value) (Value, error) {
 			break
 		}
 	}
+	// getRecentsSince() returns array_reverse($recent): the changelog is
+	// scanned newest-first to pick the newest change per page, then the
+	// collected entries are reversed so callers receive them oldest-first.
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
 	return Array(items...), nil
 }
 

@@ -1,0 +1,145 @@
+[
+  {
+    "method": "core.listMedia",
+    "args": [
+      "",
+      "",
+      0,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:c:three.txt\",\"revision\":1700000000,\"size\":5,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"root.txt\",\"revision\":1700000000,\"size\":4,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "",
+      "",
+      1,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"root.txt\",\"revision\":1700000000,\"size\":4,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "",
+      "",
+      2,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"root.txt\",\"revision\":1700000000,\"size\":4,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "",
+      "",
+      3,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"root.txt\",\"revision\":1700000000,\"size\":4,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "",
+      "",
+      4,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:c:three.txt\",\"revision\":1700000000,\"size\":5,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"root.txt\",\"revision\":1700000000,\"size\":4,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a",
+      "",
+      0,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:c:three.txt\",\"revision\":1700000000,\"size\":5,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a",
+      "",
+      1,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a",
+      "",
+      2,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a",
+      "",
+      3,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:c:three.txt\",\"revision\":1700000000,\"size\":5,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:one.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a:b",
+      "",
+      0,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:c:three.txt\",\"revision\":1700000000,\"size\":5,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a:b",
+      "",
+      1,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a:b",
+      "",
+      2,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  },
+  {
+    "method": "core.listMedia",
+    "args": [
+      "a:b",
+      "",
+      3,
+      false
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"a:b:c:three.txt\",\"revision\":1700000000,\"size\":5,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"},{\"id\":\"a:b:two.txt\",\"revision\":1700000000,\"size\":3,\"permission\":8,\"isimage\":false,\"hash\":\"\",\"author\":\"\"}]"
+  }
+]

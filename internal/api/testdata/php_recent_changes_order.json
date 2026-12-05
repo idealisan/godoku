@@ -1,0 +1,26 @@
+[
+  {
+    "method": "core.getRecentPageChanges",
+    "args": [
+      0
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"wiki:welcome\",\"revision\":1796396797,\"author\":\"\",\"ip\":\"127.0.0.1\",\"summary\":\"created - external edit\",\"type\":\"C\",\"sizechange\":1705},{\"id\":\"x\",\"revision\":1796402385,\"author\":\"\",\"ip\":\"127.0.0.1\",\"summary\":\"\",\"type\":\"E\",\"sizechange\":1},{\"id\":\"wiki:simple\",\"revision\":1796434067,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"created - external edit\",\"type\":\"C\",\"sizechange\":78},{\"id\":\"auditmeta:golden\",\"revision\":1796435993,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"a small edit\",\"type\":\"E\",\"sizechange\":1},{\"id\":\"test:meta\",\"revision\":1796436852,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"a small edit\",\"type\":\"E\",\"sizechange\":1},{\"id\":\"test:golden\",\"revision\":1796437714,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"a small edit\",\"type\":\"E\",\"sizechange\":1}]"
+  },
+  {
+    "method": "core.getRecentPageChanges",
+    "args": [
+      1796434000
+    ],
+    "ok": true,
+    "value": "[{\"id\":\"wiki:simple\",\"revision\":1796434067,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"created - external edit\",\"type\":\"C\",\"sizechange\":78},{\"id\":\"auditmeta:golden\",\"revision\":1796435993,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"a small edit\",\"type\":\"E\",\"sizechange\":1},{\"id\":\"test:meta\",\"revision\":1796436852,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"a small edit\",\"type\":\"E\",\"sizechange\":1},{\"id\":\"test:golden\",\"revision\":1796437714,\"author\":\"\",\"ip\":\"0.0.0.0\",\"summary\":\"a small edit\",\"type\":\"E\",\"sizechange\":1}]"
+  },
+  {
+    "method": "wiki.getRecentChanges",
+    "args": [
+      0
+    ],
+    "ok": true,
+    "value": "[{\"name\":\"wiki:welcome\",\"lastModified\":{},\"author\":\"\",\"version\":1796396797,\"perms\":8,\"size\":8},{\"name\":\"x\",\"lastModified\":{},\"author\":\"\",\"version\":1796402385,\"perms\":8,\"size\":3},{\"name\":\"wiki:simple\",\"lastModified\":{},\"author\":\"\",\"version\":1796434067,\"perms\":8,\"size\":7},{\"name\":\"auditmeta:golden\",\"lastModified\":{},\"author\":\"\",\"version\":1796435993,\"perms\":8,\"size\":6},{\"name\":\"test:meta\",\"lastModified\":{},\"author\":\"\",\"version\":1796436852,\"perms\":8,\"size\":5},{\"name\":\"test:golden\",\"lastModified\":{},\"author\":\"\",\"version\":1796437714,\"perms\":8,\"size\":7}]"
+  }
+]
