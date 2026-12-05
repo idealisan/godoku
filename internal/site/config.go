@@ -69,6 +69,10 @@ type Config struct {
 	Manager   string
 	// CaseSensitive controls the auth backend's username matching.
 	CaseSensitive bool
+	// Passcrypt mirrors $conf['passcrypt'] (bcrypt by default).
+	Passcrypt string
+	// DefaultGroup mirrors $conf['defaultgroup'] (user by default).
+	DefaultGroup string
 	// Users is the parsed conf/users.auth.php database (login -> profile).
 	Users map[string]UserInfo
 	// Tagline and Sidebar are template settings.
@@ -114,6 +118,8 @@ func Default() Config {
 		RemoteUser:      "!!not set!!",
 		Superuser:       "!!not set!!",
 		Manager:         "!!not set!!",
+		Passcrypt:       "bcrypt",
+		DefaultGroup:    "user",
 		Sidebar:         "sidebar",
 		RelNofollow:     true,
 	}

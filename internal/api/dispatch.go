@@ -39,6 +39,8 @@ type Config struct {
 	// IsAdmin reports whether the current request user is a superuser.
 	// It mirrors auth_isadmin() and is used to restrict ACL checks for other users.
 	IsAdmin bool
+	// Superuser mirrors $conf['superuser'] (comma-separated user/group rules).
+	Superuser string
 }
 
 // DefaultConfig returns the values matching an unmodified DokuWiki install.

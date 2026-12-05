@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/idealisan/godoku/internal/auth"
 	"github.com/idealisan/godoku/internal/phpcompat"
 	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
@@ -905,12 +907,53 @@ func sLegacyACLCheck(ctx context.Context, args []Value) (Value, error) {
 	return sACLCheck(ctx, normalized)
 }
 
-// Login/logoff/whoAmI need an authenticator that can validate credentials.
-// The shared wiki.Auth interface intentionally exposes only read-side ACL
-// helpers, so login is reported as unsupported (0) exactly like PHP when no
-// auth backend is available.
-func sLogin(context.Context, []Value) (Value, error) { return Int(0), nil }
-func sLogoff(context.Context, []Value) (Value, error) { return Int(0), nil }
+// sLogin mirrors ApiCore::login(): it delegates credential verification to
+// wiki.Auth and returns 1 on success, 0 on failure. Without an auth backend
+// (or with useacl=0) PHP returns 0, which is what we do here too.
+func sLogin(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !s.Config.UseACL || s.Auth == nil || len(args) < 2 {
+		return Int(0), nil
+	}
+	user := stripControl(args[0].phpString())
+	pass := stripControl(args[1].phpString())
+	ok, err := s.Auth.Login(ctx, user, pass)
+	if err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	if ok {
+		return Int(1), nil
+	}
+	return Int(0), nil
+}
+
+// sLogoff mirrors ApiCore::logoff(): 1 when an auth backend is available,
+// otherwise 0.
+func sLogoff(ctx context.Context, _ []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !s.Config.UseACL || s.Auth == nil {
+		return Int(0), nil
+	}
+	if err := s.Auth.Logoff(ctx); err != nil {
+		return Int(0), nil
+	}
+	return Int(1), nil
+}
+
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
 
 func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
@@ -943,15 +986,92 @@ func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
 	), nil
 }
 
-// sCreateUser / sDeleteUsers require an auth backend with user-modification
-// support, which the shared wiki.Auth interface intentionally does not expose.
-// They return the PHP "not permitted" result instead of faking success.
-func sCreateUser(context.Context, []Value) (Value, error) {
-	return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to create users"}}
+// isAdmin reports whether the current request principal is a superuser,
+// mirroring PHP's auth_isadmin(). It uses wiki.Auth when available and falls
+// back to the server's explicit IsAdmin flag in tests.
+func isAdmin(ctx context.Context, s *Server) bool {
+	if s.Auth != nil {
+		p := currentPrincipal(ctx, s)
+		if s.Auth.IsAdmin(p) || s.Auth.IsMember(s.Config.Superuser, p) {
+			return true
+		}
+	}
+	return s.Config.IsAdmin
 }
 
-func sDeleteUsers(context.Context, []Value) (Value, error) {
-	return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to delete users"}}
+// sCreateUser mirrors LegacyApiCore::legacyCreateUser(): only admins may
+// create users, and the auth backend must support addUser.
+func sCreateUser(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !isAdmin(ctx, s) {
+		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to create users"}}
+	}
+	if s.Auth == nil || len(args) < 1 || args[0].kind != kindStruct {
+		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Authentication backend can't do addUser"}}
+	}
+	structVal := args[0]
+	get := func(name string) string {
+		v, ok := structVal.Get(name)
+		if !ok || v.kind == kindNil {
+			return ""
+		}
+		return v.phpString()
+	}
+	user := cleanUser(get("user"))
+	password := get("password")
+	name := get("name")
+	email := get("mail")
+	groups := get("groups")
+	if user == "" {
+		return Nil(), &RemoteError{Code: 401, Message: "Empty or invalid user given"}
+	}
+	if name == "" {
+		return Nil(), &RemoteError{Code: 402, Message: "Empty or invalid user name given"}
+	}
+	if email == "" || !strings.Contains(email, "@") {
+		return Nil(), &RemoteError{Code: 403, Message: "Empty or invalid mail address given"}
+	}
+	if err := s.Auth.CreateUser(ctx, user, password, name, email, groups); err != nil {
+		switch err {
+		case ErrUserExists:
+			return Bool(false), nil
+		case ErrInvalidUser:
+			return Nil(), &RemoteError{Code: 401, Message: "Empty or invalid user given"}
+		case ErrInvalidName:
+			return Nil(), &RemoteError{Code: 402, Message: "Empty or invalid user name given"}
+		case ErrInvalidMail:
+			return Nil(), &RemoteError{Code: 403, Message: "Empty or invalid mail address given"}
+		default:
+			return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+		}
+	}
+	return Bool(true), nil
+}
+
+// sDeleteUsers mirrors LegacyApiCore::legacyDeleteUsers().
+func sDeleteUsers(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !isAdmin(ctx, s) {
+		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to delete users"}}
+	}
+	if s.Auth == nil || len(args) < 1 || args[0].kind != kindArray {
+		return Bool(false), nil
+	}
+	users := []string{}
+	for _, v := range args[0].List() {
+		users = append(users, v.phpString())
+	}
+	deleted, err := s.Auth.DeleteUsers(ctx, users)
+	if err != nil {
+		return Bool(false), nil
+	}
+	return Bool(len(deleted) > 0), nil
 }
 
 // readFile joins dataDir and a relative path and reads the file.
