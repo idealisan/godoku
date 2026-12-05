@@ -23,8 +23,14 @@ func dynamicReference(t *testing.T) string {
 	// CI provides GODOKU_REF_ROOT; prefer it over local development paths so
 	// the golden tests actually exercise the checkout under test instead of
 	// silently skipping when a developer copy exists elsewhere.
+	envRoot := os.Getenv("GODOKU_REF_ROOT")
+	if envRoot != "" {
+		if _, err := os.Stat(filepath.Join(envRoot, "lib", "exe", "css.php")); err != nil {
+			t.Fatalf("GODOKU_REF_ROOT=%q is not a valid DokuWiki checkout: %v", envRoot, err)
+		}
+		return envRoot
+	}
 	for _, p := range []string{
-		os.Getenv("GODOKU_REF_ROOT"),
 		filepath.Join(os.Getenv("HOME"), "Developer", "dokuwiki-reference"),
 		filepath.Join("..", "..", "dokuwiki-reference"),
 	} {

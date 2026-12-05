@@ -58,7 +58,7 @@ func TestStrictPHPParity(t *testing.T) {
 			_ = os.MkdirAll(cacheDir, 0o777)
 			addr := startPHPServer(t, php, root)
 			want := fetchPage(t, addr, id)
-			got := godokuPageHTML(t, root, data, addr, id)
+			got := godokuPageHTML(t, root, data, addr, id, phpPageTime(want))
 			if got != want {
 				t.Errorf("HTML not byte-identical for %s (PHP=%d bytes, Go=%d bytes)\n%s",
 					id, len(want), len(got), firstDiff(want, got))
@@ -105,7 +105,7 @@ func fetchPage(t *testing.T, addr, id string) string {
 	return string(b)
 }
 
-func godokuPageHTML(t *testing.T, root, data, addr, id string) string {
+func godokuPageHTML(t *testing.T, root, data, addr, id string, frozenNow time.Time) string {
 	t.Helper()
 	cfg := site.Default()
 	cfg.DataDir = data
@@ -134,6 +134,7 @@ func godokuPageHTML(t *testing.T, root, data, addr, id string) string {
 		Template:  cfg.Template,
 		StartPage: cfg.StartPage,
 		MediaSalt: cfg.SecuritySalt,
+		Now:       func() time.Time { return frozenNow },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +144,31 @@ func godokuPageHTML(t *testing.T, root, data, addr, id string) string {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec.Body.String()
+}
+
+// phpPageTime extracts the taskrunner web-bug timestamp from a PHP page. It
+// lets the Go side use a frozen clock equal to PHP's request time, avoiding
+// cross-second flakiness in strict byte-for-byte parity (F-11).
+func phpPageTime(page string) time.Time {
+	i := strings.Index(page, "taskrunner.php?id=")
+	if i < 0 {
+		return time.Now()
+	}
+	rest := page[i:]
+	j := strings.IndexByte(rest, '&')
+	if j < 0 {
+		return time.Now()
+	}
+	rest = rest[j+1:]
+	rest = strings.TrimPrefix(rest, "amp;")
+	if k := strings.IndexAny(rest, "\"' "); k >= 0 {
+		rest = rest[:k]
+	}
+	n, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil {
+		return time.Now()
+	}
+	return time.Unix(n, 0).UTC()
 }
 
 func readSalt(data string) string {

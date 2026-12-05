@@ -24,6 +24,42 @@ type fullWikiStore struct {
 	dir string
 }
 
+// isolateLocks copies the reference data directory into a temporary directory
+// and drops any lock files left by PHP sessions. A stale lock changes the
+// docInfo line and makes golden comparisons flaky (F-11).
+func isolateLocks(t *testing.T, src string) string {
+	t.Helper()
+	dst := t.TempDir()
+	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if strings.HasPrefix(rel, "locks"+string(filepath.Separator)) {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return err
+		}
+		return os.Chtimes(target, info.ModTime(), info.ModTime())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
 // TestFullChainGolden renders a real page through the real parser and the
 // real template, then compares it byte-for-byte with a page captured from
 // `php -S` after NormalizeHTML. This is the full-chain complement to
@@ -36,6 +72,7 @@ func TestFullChainGolden(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dataDir, "pages", "wiki", "welcome.txt")); err != nil {
 		t.Skipf("reference data dir not available at %s", dataDir)
 	}
+	dataDir = isolateLocks(t, dataDir)
 	store, err := storage.NewStore(dataDir)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +163,8 @@ func TestActionGolden(t *testing.T) {
 	body := rec.Body.String()
 	for _, want := range []string{
 		`mode_edit`, `<form id="dw__editform"`, `name="wikitext"`,
-		`name="changecheck"`, `name="summary"`, `class="button"`,
+		`name="changecheck"`, `name="summary"`, `id="edbtn__save"`,
+		`id="wiki__editbar"`, `id="edit__summary"`, `<script>textChanged = false;</script>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("edit page missing %q", want)

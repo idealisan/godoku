@@ -81,7 +81,13 @@ func (s *fakeStore) ReadMedia(_ context.Context, id string, _ int64) ([]byte, er
 func (s *fakeStore) WriteMedia(context.Context, string, []byte, wiki.PageEdit) error {
 	return nil
 }
-func (s *fakeStore) ListMedia(context.Context, string) ([]string, error) { return nil, nil }
+func (s *fakeStore) ListMedia(context.Context, string) ([]string, error) {
+	out := make([]string, 0, len(s.media))
+	for id := range s.media {
+		out = append(out, id)
+	}
+	return out, nil
+}
 func (s *fakeStore) MediaInfo(context.Context, string, int64) (wiki.MediaInfo, error) {
 	return wiki.MediaInfo{}, nil
 }

@@ -11,9 +11,13 @@
         <description></description>
         <link>http://127.0.0.1:8899/</link>
         <image rdf:resource="http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg" />
-       <dc:date>2026-12-05T00:00:26+00:00</dc:date>
+       <dc:date>2026-12-05T02:23:17+00:00</dc:date>
         <items>
             <rdf:Seq>
+                <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=test:meta&amp;rev=1796436852&amp;do=diff"/>
+                <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=auditmeta:golden&amp;rev=1796435993&amp;do=diff"/>
+                <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=test:golden&amp;rev=1796434140&amp;do=diff"/>
+                <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=wiki:simple&amp;rev=1796434067&amp;do=diff"/>
                 <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=x&amp;rev=1796402385&amp;do=diff"/>
                 <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff"/>
             </rdf:Seq>
@@ -24,6 +28,38 @@
         <link>http://127.0.0.1:8899/</link>
         <url>http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg</url>
     </image>
+    <item rdf:about="http://127.0.0.1:8899/doku.php?id=test:meta&amp;rev=1796436852&amp;do=diff">
+        <dc:format>text/html</dc:format>
+        <dc:date>2026-12-05T02:14:12+00:00</dc:date>
+        <dc:creator>Anonymous (anonymous@undisclosed.example.com)</dc:creator>
+        <title>meta - a small edit</title>
+        <link>http://127.0.0.1:8899/doku.php?id=test:meta&amp;rev=1796436852&amp;do=diff</link>
+        <description>second version</description>
+    </item>
+    <item rdf:about="http://127.0.0.1:8899/doku.php?id=auditmeta:golden&amp;rev=1796435993&amp;do=diff">
+        <dc:format>text/html</dc:format>
+        <dc:date>2026-12-05T01:59:53+00:00</dc:date>
+        <dc:creator>Anonymous (anonymous@undisclosed.example.com)</dc:creator>
+        <title>golden - a small edit</title>
+        <link>http://127.0.0.1:8899/doku.php?id=auditmeta:golden&amp;rev=1796435993&amp;do=diff</link>
+        <description>second version</description>
+    </item>
+    <item rdf:about="http://127.0.0.1:8899/doku.php?id=test:golden&amp;rev=1796434140&amp;do=diff">
+        <dc:format>text/html</dc:format>
+        <dc:date>2026-12-05T01:29:00+00:00</dc:date>
+        <dc:creator>Anonymous (anonymous@undisclosed.example.com)</dc:creator>
+        <title>golden - a small edit</title>
+        <link>http://127.0.0.1:8899/doku.php?id=test:golden&amp;rev=1796434140&amp;do=diff</link>
+        <description></description>
+    </item>
+    <item rdf:about="http://127.0.0.1:8899/doku.php?id=wiki:simple&amp;rev=1796434067&amp;do=diff">
+        <dc:format>text/html</dc:format>
+        <dc:date>2026-12-05T01:27:47+00:00</dc:date>
+        <dc:creator>Anonymous (anonymous@undisclosed.example.com)</dc:creator>
+        <title>simple - created - external edit</title>
+        <link>http://127.0.0.1:8899/doku.php?id=wiki:simple&amp;rev=1796434067&amp;do=diff</link>
+        <description></description>
+    </item>
     <item rdf:about="http://127.0.0.1:8899/doku.php?id=x&amp;rev=1796402385&amp;do=diff">
         <dc:format>text/html</dc:format>
         <dc:date>2026-12-04T16:39:45+00:00</dc:date>
