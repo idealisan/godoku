@@ -51,15 +51,15 @@ func randomBytes(n int) []byte {
 //   AES-256-CBC(key=PBKDF2(secret, "phpseclib/salt", 1000), IV=random) of
 //   (IV || plaintext) with PKCS#7 padding, prefixed by the plain IV.
 func authEncrypt(plaintext []byte, secret string) []byte {
-	key := pbkdf2SHA1([]byte(secret), []byte("phpseclib/salt"), 1000, 32)
+	key := pbkdf2SHA1([]byte(secret), []byte("phpseclib"), 1000, 16)
 	iv := randomBytes(aes.BlockSize)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil
 	}
-	// phpseclib encrypts (IV || plaintext), not just plaintext.
-	plain := make([]byte, 0, len(iv)+len(plaintext))
-	plain = append(plain, iv...)
+	// phpseclib encrypts just the plaintext with the explicit IV; the IV is
+	// prepended to the returned ciphertext by auth_encrypt().
+	plain := make([]byte, 0, len(plaintext))
 	plain = append(plain, plaintext...)
 	padLen := aes.BlockSize - len(plain)%aes.BlockSize
 	for i := 0; i < padLen; i++ {
@@ -75,7 +75,7 @@ func authDecrypt(ciphertext []byte, secret string) []byte {
 	if len(ciphertext) < 2*aes.BlockSize {
 		return nil
 	}
-	key := pbkdf2SHA1([]byte(secret), []byte("phpseclib/salt"), 1000, 32)
+	key := pbkdf2SHA1([]byte(secret), []byte("phpseclib"), 1000, 16)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil
@@ -95,9 +95,5 @@ func authDecrypt(ciphertext []byte, secret string) []byte {
 		return nil
 	}
 	plain = plain[:len(plain)-pad]
-	if len(plain) < aes.BlockSize {
-		return nil
-	}
-	// The first block is the (encrypted) IV; phpseclib discards it.
-	return plain[aes.BlockSize:]
+	return plain
 }
