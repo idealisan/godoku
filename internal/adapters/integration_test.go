@@ -381,7 +381,9 @@ func TestEndToEndPutPageVersionOrder(t *testing.T) {
 		t.Fatalf("getPageVersions failed: %s", rec.Body.String())
 	}
 	body := rec.Body.String()
-	for _, sum := range []string{"first revision", "second revision", "third revision"} {
+	// PHP's getPageHistory() skips the current (last) changelog revision, so
+	// with three putPage edits the API reports the first two revisions only.
+	for _, sum := range []string{"first revision", "second revision"} {
 		if !strings.Contains(body, sum) {
 			t.Errorf("getPageVersions is missing %q: %q", sum, body)
 		}

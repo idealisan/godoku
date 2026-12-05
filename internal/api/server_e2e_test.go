@@ -30,6 +30,8 @@ func TestServerEndToEnd(t *testing.T) {
 	}
 	cfg := site.Default()
 	cfg.DataDir = dir
+	// site.Default() matches PHP's remote=0; the RPC test must opt in.
+	cfg.Remote = true
 	cfg.RemoteUser = ""
 	cfg.UseACL = true
 	cfg.Superuser = "admin"
