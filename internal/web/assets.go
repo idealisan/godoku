@@ -1,17 +1,13 @@
 package web
 
 import (
-	"crypto/md5"
 	"embed"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"time"
 )
 
 // bundledAssets contains the complete DokuWiki lib/ tree (minus the PHP
@@ -21,14 +17,6 @@ import (
 //go:embed testdata/assets/lib
 var bundledAssets embed.FS
 
-// Golden copies of PHP's generated endpoints. The files were captured from
-// the PHP reference with the default configuration; serving them verbatim
-// makes the default deployment byte-compatible with PHP without shipping a
-// PHP interpreter or re-implementing its CSS/JS minifiers.
-//
-//go:embed testdata/assets/generated
-var generatedAssets embed.FS
-
 var assetMIME = map[string]string{
 	".css":   "text/css; charset=utf-8",
 	".js":    "application/javascript; charset=utf-8",
@@ -37,7 +25,7 @@ var assetMIME = map[string]string{
 	".gif":   "image/gif",
 	".jpg":   "image/jpeg",
 	".jpeg":  "image/jpeg",
-	".ico":   "image/x-icon",
+	".ico":   "image/vnd.microsoft.icon",
 	".woff":  "font/woff",
 	".woff2": "font/woff2",
 	".ttf":   "font/ttf",
@@ -142,11 +130,11 @@ func (h *Handler) serveGenerated(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/jquery.php"):
 		h.serveJQuery(w)
 	case strings.HasSuffix(path, "/manifest.php"):
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Type", "application/manifest+json")
 		fmt.Fprintf(w, `{"display":"standalone","scope":%q,"name":%q,"short_name":%q,"description":"","start_url":%q,"background_color":"#fff","theme_color":%q,"icons":[{"src":%q,"sizes":"17x17 512x512","type":"image/svg+xml"}]}`,
 			h.basePath(), h.cfg.Title, h.cfg.Title, h.basePath(), h.cfg.ThemeColor, h.siteURL+"lib/exe/fetch.php?media=wiki:dokuwiki.svg")
 	case strings.HasSuffix(path, "/opensearch.php"):
-		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		w.Header().Set("Content-Type", "application/opensearchdescription+xml; charset=utf-8")
 		fmt.Fprintf(w, "<?xml version=\"1.0\"?>\n<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n  <ShortName>%s</ShortName>\n  <Image width=\"16\" height=\"16\" type=\"image/x-icon\">%slib/tpl/%s/images/favicon.ico</Image>\n  <Url type=\"text/html\" template=\"%sdoku.php?do=search&amp;id={searchTerms}\" />\n  <Url type=\"application/x-suggestions+json\" template=\"%slib/exe/ajax.php?call=suggestions&amp;q={searchTerms}\" />\n</OpenSearchDescription>\n",
 			hsc(h.cfg.Title), h.siteURL, h.cfg.Template, h.siteURL, h.siteURL)
 	case strings.HasSuffix(path, "/feed.php"):
@@ -162,34 +150,4 @@ func (h *Handler) serveGenerated(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) writeGenerated(w http.ResponseWriter, name string) {
-	data, err := generatedAssets.ReadFile("testdata/assets/generated/" + name)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	// Compute a stable ETag from the golden content, matching PHP's
-	// cache-friendly headers.
-	sum := md5.Sum(data)
-	w.Header().Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
-	w.Header().Set("Last-Modified", time.Unix(0, 0).UTC().Format(http.TimeFormat))
-	_, _ = w.Write(data)
-}
 
-// assetTseed mirrors PHP's tpl_metaheaders(): md5 of the update version and
-// the mtimes of the CSS/JS files. The frozen golden files use fixed timestamps
-// captured from the reference checkout.
-func assetTseed(kind string) string {
-	switch kind {
-	case "js":
-		return "8faf3dc90234d51a499f4f428a0eae43"
-	default:
-		return "4bfc33620f7172e07ce8577a7424e363"
-	}
-}
-
-// parseAssetRev extracts a numeric revision from an asset URL query.
-func parseAssetRev(s string) int64 {
-	n, _ := strconv.ParseInt(s, 10, 64)
-	return n
-}

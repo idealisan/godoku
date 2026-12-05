@@ -100,8 +100,17 @@ type Config struct {
 	CSSFeed bool
 	// JSLang is the $lang['js'] array embedded by js.php.
 	JSLang map[string]any
-	// FeedRecent mirrors $conf['recent']; default 15.
+	// FeedRecent mirrors $conf['recent']; default 20 in the reference conf.
 	FeedRecent int
+	// FeedType mirrors $conf['rss_type'] (rss1 by default).
+	FeedType string
+	// Sitemap mirrors $conf['sitemap'] (days; 0 disables generation). The
+	// Sitemap menu link omits rel=nofollow on the start page only when a
+	// sitemap is actually produced.
+	Sitemap int
+	// UseACL mirrors $conf['useacl']. It controls whether the user-tools
+	// menu is rendered at all.
+	UseACL bool
 
 	// JSInfo holds extra fields injected into the JSINFO object.
 	JSInfo map[string]any
