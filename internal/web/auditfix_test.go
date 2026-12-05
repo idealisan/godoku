@@ -317,7 +317,7 @@ func TestFetchAndDetail(t *testing.T) {
 		t.Errorf("valid resize token status = %d", got)
 	}
 	detail := serveWithCookie(t, h, "/lib/exe/detail.php?media=wiki:logo.svg", "", "")
-	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "imgdetail") {
+	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), "img_detail") {
 		t.Fatalf("detail status=%d", detail.Code)
 	}
 	missing := serveWithCookie(t, h, "/lib/exe/fetch.php?media=wiki:nope.svg", "", "")
