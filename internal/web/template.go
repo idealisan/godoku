@@ -588,11 +588,12 @@ func pageTools(m templateModel, wl func(id, do string) string) string {
 		{"backlink", "backlink", "", "Backlinks", svgBacklink},
 		{"top", "", "t", "Back to top", svgTop},
 	}
-	// Non-show actions include a "Show page" item before Edit.
+	// PHP's Edit menu item mutates into "Show page" whenever the current
+	// action is not "show"; it is replaced, not prepended.
 	if m.act != "show" && m.act != "" {
-		items = append([]item{{"show", "", "v", "Show page", svgShow}}, items...)
+		items[0] = item{"show", "", "v", "Show page", svgShow}
 	}
-	if !m.exists {
+	if !m.exists && (m.act == "show" || m.act == "") {
 		items[0].class = "create"
 		items[0].svg = svgCreate
 	}
@@ -605,7 +606,9 @@ func pageTools(m templateModel, wl func(id, do string) string) string {
 		if it.do != "" {
 			href = wl(m.pageID, it.do)
 		} else if it.class == "show" {
-			href = wl(m.pageID, "")
+			// PHP's mutated Edit item uses ['do' => ''], so wl() emits
+			// "?id=…&amp;do=" (with an empty do parameter).
+			href = wl(m.pageID, "") + "&amp;do="
 		}
 		title := it.label
 		b.WriteString(`<li class="` + it.class + `"><a href="` + href + `" title="` + title)
