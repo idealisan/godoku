@@ -48,8 +48,9 @@ func randomBytes(n int) []byte {
 }
 
 // authEncrypt produces the same byte layout as PHP's auth_encrypt():
-//   AES-256-CBC(key=PBKDF2(secret, "phpseclib/salt", 1000), IV=random) of
-//   (IV || plaintext) with PKCS#7 padding, prefixed by the plain IV.
+//
+//	AES-256-CBC(key=PBKDF2(secret, "phpseclib/salt", 1000), IV=random) of
+//	(IV || plaintext) with PKCS#7 padding, prefixed by the plain IV.
 func authEncrypt(plaintext []byte, secret string) []byte {
 	key := pbkdf2SHA1([]byte(secret), []byte("phpseclib"), 1000, 16)
 	iv := randomBytes(aes.BlockSize)

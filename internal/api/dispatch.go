@@ -31,6 +31,9 @@ type Config struct {
 	Deleted string
 	// Recent is $conf['recent'], the number of recent changes returned.
 	Recent int
+	// UseHeading mirrors $conf['useheading']; when set, search results use
+	// the first heading of a page as its title.
+	UseHeading bool
 	// BaseURL / SiteURL pin the renderer environment for getPageHTML.
 	BaseURL string
 	SiteURL string

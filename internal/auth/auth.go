@@ -104,7 +104,7 @@ type Auth struct {
 	// records holds the full user database loaded from UsersFile, including
 	// password hashes. It is nil until loadUsersFile is called.
 	records map[string]userRecord
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	// sessions holds login state keyed by a browser/session identifier.
 	sessions map[string]sessionInfo
 }
@@ -263,7 +263,10 @@ func (a *Auth) WhoAmI(ctx context.Context) wiki.Principal {
 }
 
 func (a *Auth) decorate(p wiki.Principal) wiki.Principal {
-	if info, ok := a.users[p.User]; ok && len(p.Groups) == 0 {
+	a.mu.RLock()
+	info, ok := a.users[p.User]
+	a.mu.RUnlock()
+	if ok && len(p.Groups) == 0 {
 		p.Groups = append([]string{}, info.Groups...)
 	}
 	p.Admin = a.IsAdmin(p)

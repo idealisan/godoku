@@ -495,3 +495,39 @@ func (a *Auth) clearCookie(ctx context.Context) {
 	})
 }
 
+// UserInfo returns the profile of a user as plain strings, allowing other
+// packages (e.g. the web user actions) to query it without depending on
+// auth.UserInfo. It mirrors the helper provided by the simpler backend.
+func (a *Auth) UserInfo(user string) (name, email string, groups []string, ok bool) {
+	a.mu.Lock()
+	rec, found := a.records[user]
+	if !found {
+		rec, found = a.usersToRecord(user)
+	}
+	a.mu.Unlock()
+	if !found {
+		return "", "", nil, false
+	}
+	return rec.Name, rec.Mail, append([]string{}, rec.Groups...), true
+}
+
+// usersToRecord builds a record from cfg.Users when no full user file is
+// configured. Such entries have no password hash.
+func (a *Auth) usersToRecord(user string) (userRecord, bool) {
+	info, ok := a.users[user]
+	if !ok {
+		return userRecord{}, false
+	}
+	return userRecord{UserInfo: info}, true
+}
+
+// UserNames returns all login names known to the backend.
+func (a *Auth) UserNames() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]string, 0, len(a.users))
+	for u := range a.users {
+		out = append(out, u)
+	}
+	return out
+}

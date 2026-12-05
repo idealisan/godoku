@@ -17,7 +17,8 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
 - `cleanID` uses `internal/storage.CleanIDWithConfig` (full Unicode de-accenting).
 - `getPageHTML` renders through the injected `wiki.Renderer` (no placeholder);
   a missing renderer returns fault `-32603`.
-- Revisions are passed to `wiki.Store`; attic `.gz` files are read and inflated.
+- Page revisions are passed to `wiki.Store`; attic `.gz` files are read and
+  inflated.
 - ACL checks use `wiki.Auth` and restrict other-user checks to admins (error 114).
 - `getPagelist`/`listPages` use real `wiki.PageInfo` (rev, mtime, perms, size).
 - Hash trimming uses PHP's ASCII-only `trim()` semantics.
@@ -44,6 +45,32 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
   `dokuwiki.createUser`/`deleteUsers` enforce the PHP admin check and error
   codes. Cross-language tests verify hashes in both directions with PHP.
 
+## Gap fixes (Foundation 2 interfaces)
+
+1. **User management.** `dokuwiki.createUser`/`deleteUsers` now call
+   `wiki.Auth.CreateUser`/`DeleteUsers`; `core.login`/`logoff` call
+   `Auth.Login`/`Logoff`. PHP's admin gate (114), validation codes (401/402/403),
+   and boolean/int return values were checked against PHP-generated goldens.
+2. **Fulltext search.** `searchPages`/`legacySearch` now use
+   `wiki.Store.Search`, which ports DokuWiki's tokenizer, stopword list, term
+   scoring, indexed-page filtering and `<strong class="search_hit">` snippet
+   extraction. Scores, titles and result ordering match PHP golden values for
+   the bundled reference pages.
+3. **Media revisions.** `getMedia`/`getMediaInfo` pass `$rev` to
+   `Store.ReadMedia`/`MediaInfo`; `data/media_attic` revisions are read and
+   returned with the correct revision, size and MD5 hash (PHP golden verified).
+4. **Media uploads.** `saveMedia` implements `conf/mime.conf` extension
+   whitelisting, PHP's `media_contentcheck()` (image signature and XSS checks),
+   base64 cleanup, empty-file handling, and the `media_save()` overwrite policy
+   with PHP's error messages and code 236. Illegal IDs are cleaned by `cleanID`.
+5. **Cross-request locks.** `core.unlockPages` uses `Store.IsLocked` plus
+   `ForceUnlock`; `lockPages` skips pages that are already locked.
+6. **Time methods.** `getWikiTime`/`getTime` use the injectable `timeNow`
+   clock and are frozen to the PHP golden timestamp in tests.
+7. **Pattern matching.** `listMedia` compiles PCRE-style `/pattern/flags`
+   patterns with Go's `regexp` (`i`, `m`, `s`, `U`, `u`); invalid patterns are
+   treated as "no match", exactly like PHP's `@preg_match()`.
+
 ## Remaining differences
 
 1. **Backlinks / media usage.** These API methods still derive results from
@@ -61,3 +88,6 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
    semantics are verified against PHP golden; exact snippet context windows
    can shift by a few characters on long pages because Go's rune-based
    scanning differs from PHP's byte-offset `preg_match` in edge cases.
+6. **Search result revision for externally edited pages.** `PageHit.revision`
+   for pages without a changelog entry is derived from the file mtime by PHP,
+   while `wiki.Store.PageInfo` may prefer the changelog revision.

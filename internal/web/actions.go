@@ -103,9 +103,9 @@ func (h *Handler) saveAction(w http.ResponseWriter, r *http.Request, id, oldText
 		return
 	}
 	edit := wiki.PageEdit{
-		User:    r.Form.Get("author"),
-		Summary: r.Form.Get("summary"),
-		Minor:   r.Form.Get("minor") == "1",
+		User:     r.Form.Get("author"),
+		Summary:  r.Form.Get("summary"),
+		Minor:    r.Form.Get("minor") == "1",
 		IsCreate: oldText == "",
 	}
 	if err := h.cfg.Store.WritePage(context.Background(), wiki.PageID(id), text, edit); err != nil {
@@ -276,35 +276,6 @@ func (h *Handler) renderExport(w http.ResponseWriter, r *http.Request, act, id s
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprintf(w, "<html><body><h1>%s</h1><p>Export format %s is not available.</p></body></html>", hsc(id), hsc(act))
 	}
-}
-
-// renderUserAction implements login/logout/register/resendpwd/profile/
-// profile_delete/subscribe/authtoken/admin. With ACL and user backends not
-// configured, PHP shows the relevant form and a "not enabled" notice.
-func (h *Handler) renderUserAction(w http.ResponseWriter, r *http.Request, act, id string) {
-	var b strings.Builder
-	switch act {
-	case "login":
-		b.WriteString(`<form id="dw__login" method="post" action="` + h.wl(id, "login", "&amp;") + `" accept-charset="utf-8"><div class="no"><fieldset><legend>Login</legend><label class="block"><span>User:</span><input type="text" name="u" class="edit" /></label><label class="block"><span>Password:</span><input type="password" name="p" class="edit" /></label><label class="simple"><input type="checkbox" name="remember" value="1" id="remember__me" /> Remember me</label><button type="submit" class="button">Login</button></fieldset></div></form>`)
-	case "logout":
-		http.SetCookie(w, &http.Cookie{Name: "DokuWiki", Value: "", Path: "/", MaxAge: -1})
-		b.WriteString(`<p>You are now logged out.</p>`)
-	case "register":
-		b.WriteString(`<p>Registration is disabled.</p>`)
-	case "resendpwd":
-		b.WriteString(`<form id="dw__resendpwd" method="post" action="` + h.wl(id, "resendpwd", "&amp;") + `" accept-charset="utf-8"><fieldset><legend>Reset password</legend><label class="block"><span>User or email:</span><input type="text" name="pw" class="edit" /></label><button type="submit" class="button">Send</button></fieldset></form>`)
-	case "profile":
-		b.WriteString(`<p>User profiles are not available without an authentication backend.</p>`)
-	case "profile_delete":
-		b.WriteString(`<p>User account deletion is not available.</p>`)
-	case "subscribe":
-		b.WriteString(`<form id="subscribe__form" method="post" action="` + h.wl(id, "subscribe", "&amp;") + `" accept-charset="utf-8"><fieldset><legend>Subscribe</legend><label><input type="radio" name="sub" value="1" /> Subscribe to changes</label><label><input type="radio" name="sub" value="0" /> Unsubscribe</label><button type="submit" class="button">Save</button></fieldset></form>`)
-	case "authtoken":
-		b.WriteString(`<p>Auth tokens are not available without an authentication backend.</p>`)
-	case "admin":
-		b.WriteString(`<div class="ui-admin"><h1>Administration</h1><ul class="admin_tasks"><li><a href="` + h.wl(id, "admin", "&amp;") + `&amp;page=config">Configuration</a></li></ul><p id="admin__version">DokuWiki Go</p></div>`)
-	}
-	h.renderWithBody(w, r, id, act, b.String())
 }
 
 // renderMediaAction implements media manager and plugin actions.

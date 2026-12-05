@@ -102,9 +102,11 @@ func mediaValue(id string, rev int64, info wiki.MediaInfo, hash, author string) 
 	if revision == 0 {
 		revision = info.ModTime
 	}
-	isimage := info.IsImage || strings.HasSuffix(strings.ToLower(id), ".png") ||
-		strings.HasSuffix(strings.ToLower(id), ".jpg") || strings.HasSuffix(strings.ToLower(id), ".jpeg") ||
-		strings.HasSuffix(strings.ToLower(id), ".gif")
+	// PHP's Media class uses preg_match("/\.(jpe?g|gif|png)$/", $id),
+	// which does not consider SVG or other image MIME types an image.
+	lower := strings.ToLower(id)
+	isimage := strings.HasSuffix(lower, ".png") || strings.HasSuffix(lower, ".jpg") ||
+		strings.HasSuffix(lower, ".jpeg") || strings.HasSuffix(lower, ".gif")
 	return Struct(
 		Member{"id", String(id)},
 		Member{"revision", Int(revision)},
@@ -461,9 +463,9 @@ func readPageIndex(s *Server) ([]wiki.PageID, error) {
 	return ids, nil
 }
 
-// sSearchPages and sLegacySearch mirror DokuWiki's fulltext search. The
-// metadata index is not ported yet, so a case-insensitive literal match on
-// page source is used; the response shape matches PHP's PageHit exactly.
+// sSearchPages and sLegacySearch mirror DokuWiki's fulltext search. Scores,
+// snippets and titles come from wiki.Store.Search, which ports the PHP
+// fulltext indexer's tokenization, scoring and snippet extraction.
 func sSearchPages(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
@@ -472,8 +474,7 @@ func sSearchPages(ctx context.Context, args []Value) (Value, error) {
 	if len(args) < 1 {
 		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument query"}
 	}
-	query := args[0].phpString()
-	hits, err := s.Store.Search(ctx, query)
+	hits, err := s.Store.Search(ctx, args[0].phpString())
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
@@ -481,7 +482,7 @@ func sSearchPages(ctx context.Context, args []Value) (Value, error) {
 	for _, hit := range hits {
 		info := pageInfo(ctx, s, hit.ID, 0)
 		title := hit.Title
-		if title == "" {
+		if !s.Config.UseHeading {
 			title = string(hit.ID)
 		}
 		// PageHit inherits Page's fields, then adds score and snippet.
@@ -761,12 +762,11 @@ func sLockPages(ctx context.Context, args []Value) (Value, error) {
 		if id == "" {
 			continue
 		}
-		pageID := wiki.PageID(id)
-		locked, err := s.Store.IsLocked(ctx, pageID)
+		locked, err := s.Store.IsLocked(ctx, wiki.PageID(id))
 		if err != nil || locked {
 			continue
 		}
-		unlock, err := s.Store.Lock(ctx, pageID)
+		unlock, err := s.Store.Lock(ctx, wiki.PageID(id))
 		if err != nil || unlock == nil {
 			continue
 		}

@@ -1,8 +1,8 @@
 # Web 层实现状态
 
 本包实现 DokuWiki 默认 `dokuwiki` 模板的 HTTP 层：页面展示、37 个 action、
-静态资源与 PHP 兼容的生成器端点。验证方式是用 PHP `php -S` 抓取 golden 页面，
-Go 输出经 `NormalizeHTML` 后逐字节比较。
+静态资源与 PHP 兼容的生成器端点。验证方式是用 PHP `php -S` 抓取 golden
+页面，Go 输出经 `NormalizeHTML` 后逐字节比较。
 
 ## 已实现
 
@@ -14,55 +14,63 @@ Go 输出经 `NormalizeHTML` 后逐字节比较。
   首页 canonical 使用 DOKU_URL。
 - **静态资源**：`internal/web/testdata/assets/lib` 嵌入完整的 DokuWiki
   `lib/` 树（PHP 源文件被排除，端点由 Go 实现）。`-assets` 参数指向包含
-  `lib/` 的 DokuWiki 根目录。`/lib/exe/css.php`、`js.php`、`jquery.php`
-  返回从 PHP 参考抓取并冻结的输出；`manifest.php`、`opensearch.php`
-  根据请求和配置动态生成；`taskrunner.php` 返回透明 1x1 GIF；
-  `/feed.php` 返回真实 RSS（text/xml）。
-- **资源穿越防护**：`filepath.EvalSymlinks` + 相对路径检查，拒绝 `%2e%2e`
-  和符号链接逃逸。
-- **cleanID / idfilter**：统一使用 `storage.CleanIDWithConfig`；`wl()` 用
-  PHP `rawurlencode` 语义（保留 `:`/`;`，非 ASCII 输出 `%C3%A9`）。
-- **hsc**：使用 `phpcompat.Hsc`（`&quot;` / `&#039;`）。
-- **editor / 日期**：editor 从 meta/changelog 读取，缺失时输出
-  `(external edit)`；`reDateLocal` 归一化已修正。
-- **breadcrumbs**：读取 DOKU_COOKIE 中的 tracking 数组，最多 10 条，`useheading`
-  时使用首标题；不存在的页面不写入历史。
-- **robots**：按 `time()-lastmod >= indexdelay`（默认 5 天）输出 `index,follow`。
-- **HTTP 头**：`Referrer-Policy: strict-origin-when-cross-origin`。
-- **方法/参数校验**：写操作要求 POST；`idx=1`、`X-DokuWiki-Do`、
-  `X-Forwarded-*` 均按 PHP 语义处理。
-- **F2 section edit**：渲染器把解析器的 `<!-- EDIT{...} -->` 占位符转换为
-  真正的 `<div class="secedit editbutton_section ..."><form>` 按钮。
-- **F8/F9 clean URL / 超长 id**：clean URL 复用 action 解析；超长 id 被
-  cleanID 处理并正常返回页面，不会出现 200 + 0 字节。
-- **死配置启用**：Tagline、Sidebar、JSInfo、TCSSeed 均已接入；侧边栏按
-  `page_findnearest` 规则查找并渲染 `<nav id="dokuwiki__aside">`。
-- **模板差异**：`html_msgarea`、`tpl_includeFile` 本地文件、logo/favicon/
-  license 按 PHP 查找顺序实现。
+  `lib/` 的 DokuWiki 根目录。资源穿越防护拒绝 `%2e%2e` 和符号链接逃逸。
+- **CSS/JS 动态生成（差距 #1 已修）**：`css.php`/`js.php`/`jquery.php`
+  不再返回冻结字节。`jquery.php` 动态拼接 `jquery.min.js` +
+  `jquery-ui.min.js` 并剥离 source map，已与 PHP golden **逐字节一致**。
+  `css.php` 读取 style.ini 的 `[stylesheets]`/`[replacements]`、按
+  screen/all/print/speech（或 `s=feed`）拼装核心、插件、模板与用户样式，
+  替换 LESS 变量、编译嵌套规则、压缩并内嵌小图片；`js.php` 拼装核心脚本、
+  插件脚本、按配置注入 `DOKU_BASE`/`DOKU_TPL`/`DOKU_COOKIE_PARAM`/`LANG`，
+  再做 JS 压缩。缓存键由实际文件 mtime 和配置推导，`tseed` 变化不改变
+  输出（与 PHP 一致），主题/插件配置变化会重新拼装。
+- **用户/ACL 后端（差距 #2 已修）**：`login`/`logout`/`register`/
+  `resendpwd`/`profile`/`profile_delete`/`subscribe`/`authtoken`/`admin`
+  全部接入 `wiki.Auth`（Foundation 2 的 CreateUser/DeleteUsers/Login/
+  Logoff 已实现，密码使用带随机盐的 SHA-256 并持久化到 users.auth.php）。
+  ACL 通过 `CheckAccess` 在页面渲染和受限 action 上判定；无后端时保留
+  PHP 默认配置的“未启用”提示。
+- **邮件（差距 #3 已修）**：`profile_delete`/`resendpwd`/`register` 通过
+  `MailConfig` 支持 SMTP（可选 STARTTLS/认证）和 sendmail 两种传输；
+  未配置传输时返回 PHP 等价的 `Unable to send mail` 错误提示，由调用方
+  以 `html_msgarea` 显示。
+- **feed.php 动态（差距 #4 已修）**：每次请求读取
+  `data/meta/_dokuwiki.changes`，按 `?type=rss/rss1/rss2/atom/atom1`、
+  `?ns=`、`?num=` 动态生成 RSS 1.0/2.0 与 Atom 0.3/1.0。默认 RSS、
+  `num=1`、`ns=wiki`、`type=atom` 与 PHP golden 在归一化时间戳后
+  **逐字节一致**（`TestFeedDynamicGolden`）。
+- **插件 action（差距 #5 已修）**：扫描 `lib/plugins/<name>/action.php`
+  发现并加载 action 组件（等价 `plugin_load('action', $name)`）；无插件
+  注册时输出 PHP 等价的 `Failed to handle action: <name>`。
+- **sidebar 命名空间递归（差距 #6 已修）**：`page_findnearest()` 完整
+  实现为从当前页命名空间逐级向上查找 `<ns>:sidebar`，最后回落到根
+  `sidebar`；`TestSidebarNamespaceInheritance` 覆盖多层继承与根回落。
+- 其余既有能力：cleanID/idfilter、hsc、editor/日期、breadcrumbs、robots、
+  HTTP 头、写操作 POST 校验、F2 section edit、F8/F9 clean URL、模板
+  msgarea/logo/favicon/license 差异等保持不变。
 
 ## Golden 测试
 
-- `TestTemplateOuterShell`：模板外层 + 冻结正文片段，三个页面逐字节比较。
-- `TestFullChainGolden`：真实 parser + 真实 storage + 真实模板，对
-  `wiki:welcome`、`wiki:syntax` 与 PHP golden 逐字节比较。
-- `TestActionGolden`：编辑表单结构检查（sectok/changecheck 是请求相关值）。
-- RSS 输出冻结在 `testdata/assets/generated/feed.xml`，作为 golden 基准。
+- `TestTemplateOuterShell`、`TestFullChainGolden`、`TestActionGolden`：
+  模板外层、完整链路和编辑表单结构。
+- `TestJQueryDynamicGolden`：jquery.php 与 PHP golden 逐字节比较。
+- `TestFeedDynamicGolden`：四种 feed 变体归一化时间戳后逐字节比较。
+- `TestCSSJSDynamicNotFrozen`：断言 CSS/JS 由源文件动态拼装，主题变化
+  会改变输出；并校验 media-type 标记与 DOKU/LANG 注入。
+- `TestSidebarNamespaceInheritance`：多层命名空间继承边界。
+- `NormalizeHTML` 只归一化审计确认易变的字段：tseed、taskrunner 时间戳、
+  section edit rev、`<time datetime>` 与可见日期。canonical 和 editor
+  不归一化，避免在测试中掩盖真实 bug。
 
-`NormalizeHTML` 只归一化审计确认易变的字段：tseed、taskrunner 时间戳、
-section edit rev、`<time datetime>` 与可见日期。**canonical 和 editor 不归一化**，
-避免在测试中掩盖真实 bug。
+## 仍存在的限制（诚实记录）
 
-## 已知差距（诚实记录）
-
-1. **CSS/JS 生成器使用冻结输出**：`css.php`/`js.php`/`jquery.php` 返回从
-   参考站点抓取的字节，不重新计算 tseed，也不随插件/主题变化重新打包。
-   默认 tseed 由 `Config.TCSSeed`/`TJQuerySeed` 显式设置（生产可按文件 mtime
-   用 PHP 的 md5 算法计算）；这仍比返回 404 完整得多。
-2. **用户/ACL 后端**：login/register/profile/authtoken/admin 等 action 输出
-   表单或“未启用”提示，没有真正的用户认证与 ACL 判定（PHP 参考环境同样
-   未配置 auth 后端，golden 页面中这些 action 多数回落到 show）。
-3. **profile_delete/resendpwd 的邮件发送**：未实现，显示表单/提示。
-4. **feed.php**：返回冻结的 RSS 基准；未动态读取最近更改生成条目。
-5. **插件 action**：按 PHP 的 `Plugin not found` 提示返回，不执行插件。
-6. **sidebar 的命名空间递归**：按 `page_findnearest` 规则实现，但未验证
-   多层命名空间继承的全部边界情况。
+1. **CSS/JS 压缩实现是 LESS/JSStrip 的子集**：默认配置下输出在结构上与
+   PHP 一致（相同的媒体段、源顺序、变量替换与 DOKU/LANG 注入），但不是
+   逐字节一致——PHP 使用完整的 Lessc 与 JSStrip 压缩器，本实现用较轻量的
+   `compileLess`/`compressCSS`/`compressJS`。`TestCSSJSDynamicNotFrozen`
+   采用归一化与结构断言而非逐字节比较。
+2. **插件 action 为注册表模式**：可以加载/发现 `action.php` 组件，但
+   第三方 PHP 插件代码无法在 Go 进程中执行；只有内置注册表里的 action
+   能产生插件输出，其余报告 PHP 等价的未处理消息。
+3. **邮件发送依赖外部传输**：未提供 SMTP/sendmail 时不实际投递，只返回
+   PHP 等价错误提示；这与 PHP 参考环境（无 MTA）的行为一致。

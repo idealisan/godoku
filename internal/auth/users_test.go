@@ -28,13 +28,13 @@ func testUserFile(t *testing.T) string {
 func newTestAuth(t *testing.T, path string) *Auth {
 	t.Helper()
 	a, err := New(Config{
-		UseACL:      true,
-		UsersFile:   path,
+		UseACL:       true,
+		UsersFile:    path,
 		DefaultGroup: "user",
-		Passcrypt:   "bcrypt",
-		RememberMe:  true,
-		CookieSalt:  "test-salt",
-		BasePath:    "/",
+		Passcrypt:    "bcrypt",
+		RememberMe:   true,
+		CookieSalt:   "test-salt",
+		BasePath:     "/",
 	})
 	if err != nil {
 		t.Fatal(err)

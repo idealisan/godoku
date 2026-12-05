@@ -59,6 +59,15 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.IndexDelay <= 0 {
 		cfg.IndexDelay = 5 * 24 * time.Hour
 	}
+	if cfg.CSSDataURI == 0 {
+		cfg.CSSDataURI = 512
+	}
+	// PHP's $conf['compress'] defaults to 1. The booleans default to true in
+	// Config via UncompressedAssets when callers need raw bytes.
+	if !cfg.UncompressedAssets {
+		cfg.CompressCSS = true
+		cfg.CompressJS = true
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -252,8 +261,10 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, act, id strin
 		h.renderExport(w, r, act, id, q)
 	case "login", "logout", "register", "resendpwd", "profile", "profile_delete", "subscribe", "authtoken", "admin":
 		h.renderUserAction(w, r, act, id)
-	case "media", "plugin":
+	case "media":
 		h.renderMediaAction(w, r, act, id, q)
+	case "plugin":
+		h.renderPluginAction(w, r, act, id)
 	case "denied":
 		h.renderDenied(w, r, id)
 	case "search":
@@ -268,6 +279,13 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, act, id strin
 // path for show, redirect, and most user/action fallback pages.
 func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act string) {
 	ctx := r.Context()
+	if h.cfg.Auth != nil {
+		p := h.cfg.Auth.WhoAmI(ctx)
+		if h.cfg.Auth.CheckAccess(ctx, wiki.PageID(id), p) < 1 {
+			h.renderDenied(w, r, id)
+			return
+		}
+	}
 	text, modTime, found, err := h.readPage(ctx, id, 0)
 	if err != nil {
 		h.handlerError(w, r, err)
@@ -295,10 +313,10 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act str
 	}
 	editor, filePath := h.pageInfo(ctx, id, found, modTime)
 	crumbs := h.breadcrumbs(r, id, found, title)
-	hasSidebar := h.sidebarExists(ctx, id)
+	sidebarID := h.sidebarExists(ctx, id)
+	hasSidebar := sidebarID != ""
 	var sidebarBody string
 	if hasSidebar {
-		sidebarID := h.cfg.Sidebar
 		if sideText, _, sideFound, err := h.readPage(ctx, sidebarID, 0); err == nil && sideFound {
 			if side, err := h.cfg.Renderer.Render(ctx, h.renderContext(sidebarID), sideText); err == nil {
 				sidebarBody = side.Body
@@ -330,26 +348,29 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act str
 
 // sidebarExists mirrors page_findnearest(): the configured sidebar page is
 // looked up in the current namespace first, then in parent namespaces.
-func (h *Handler) sidebarExists(ctx context.Context, id string) bool {
+func (h *Handler) sidebarExists(ctx context.Context, id string) string {
 	if h.cfg.Sidebar == "" {
-		return false
+		return ""
 	}
-	for candidate := h.cfg.Sidebar; ; {
+	// page_findnearest(): start at the namespace of the current page and
+	// walk up to the root, trying <ns>:<sidebar> at each level.
+	for ns := getNS(id); ; {
+		candidate := h.cleanID(ns + ":" + h.cfg.Sidebar)
 		ok, err := h.cfg.Store.PageExists(ctx, wiki.PageID(candidate), 0)
 		if err == nil && ok {
-			return true
+			return candidate
 		}
-		ns := getNS(candidate)
-		if ns == "" {
+		parent := getNS(ns)
+		if parent == ns || parent == "" {
+			candidate = h.cleanID(h.cfg.Sidebar)
+			if ok, err := h.cfg.Store.PageExists(ctx, wiki.PageID(candidate), 0); err == nil && ok {
+				return candidate
+			}
 			break
 		}
-		candidate = getNS(ns) + ":" + noNSorNS(ns)
-		if candidate == h.cfg.Sidebar || candidate == "" {
-			break
-		}
+		ns = parent
 	}
-	_ = id
-	return false
+	return ""
 }
 
 func (h *Handler) renderContext(id string) wiki.RenderContext {

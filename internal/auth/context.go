@@ -37,7 +37,10 @@ func (a *Auth) PrincipalFromRequest(r *http.Request) wiki.Principal {
 		return wiki.Principal{}
 	}
 	p := wiki.Principal{User: user}
-	if info, ok := a.users[user]; ok {
+	a.mu.RLock()
+	info, ok := a.users[user]
+	a.mu.RUnlock()
+	if ok {
 		p.Groups = append([]string{}, info.Groups...)
 	}
 	p.Admin = a.IsAdmin(p)

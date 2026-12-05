@@ -62,6 +62,17 @@ type Config struct {
 	ACLFile string
 	// UsersFile is the path to conf/users.auth.php.
 	UsersFile string
+	// ConfDir is the path to the DokuWiki conf/ directory (style.ini
+	// overrides, plugin enable/disable state).
+	ConfDir string
+	// Mail transport settings for account mails.
+	SMTPServer   string
+	SMTPPort     int
+	SMTPUser     string
+	SMTPPassword string
+	SMTPTLS      bool
+	Sendmail     string
+	MailFrom     string
 	// UseACL enables ACL checks.
 	UseACL bool
 	// Superuser / Manager are comma separated user/group rules.

@@ -83,7 +83,7 @@ func (s *fakeStore) Lock(context.Context, wiki.PageID) (wiki.UnlockFunc, error) 
 }
 func (s *fakeStore) DeleteMedia(context.Context, string, wiki.PageEdit) error { return nil }
 func (s *fakeStore) IsLocked(context.Context, wiki.PageID) (bool, error)      { return false, nil }
-func (s *fakeStore) ForceUnlock(context.Context, wiki.PageID) error          { return nil }
+func (s *fakeStore) ForceUnlock(context.Context, wiki.PageID) error           { return nil }
 func (s *fakeStore) Search(context.Context, string) ([]wiki.SearchHit, error) { return nil, nil }
 
 // fragmentRenderer returns the golden wiki-body fragment recorded from the

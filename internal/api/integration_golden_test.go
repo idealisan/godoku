@@ -20,12 +20,12 @@ import (
 // phpGoldenCase mirrors one entry in TMP/php_golden.json (generated from the
 // real PHP reference by TMP/gen_golden.php, not committed).
 type phpGoldenCase struct {
-	Method  string          `json:"method"`
+	Method  string            `json:"method"`
 	Args    []json.RawMessage `json:"args"`
-	OK      bool            `json:"ok"`
-	Value   json.RawMessage `json:"value"`
-	Code    int             `json:"code"`
-	Message string          `json:"message"`
+	OK      bool              `json:"ok"`
+	Value   json.RawMessage   `json:"value"`
+	Code    int               `json:"code"`
+	Message string            `json:"message"`
 }
 
 func refDataDir(t *testing.T) string {
