@@ -98,8 +98,10 @@ func (h *Handler) feedEntries(ctx context.Context, ns string, limit int) []feedE
 			continue
 		}
 		text, err := h.cfg.Store.ReadPage(ctx, wiki.PageID(id), 0)
+		// PHP still emits a feed item for a change whose page file has since
+		// been deleted: the item has an empty description (F-08).
 		if err != nil {
-			continue
+			text = ""
 		}
 		abstract := feedAbstract(text)
 		if ms, ok := h.cfg.Store.(interface {
@@ -110,7 +112,7 @@ func (h *Handler) feedEntries(ctx context.Context, ns string, limit int) []feedE
 			}
 		}
 		title := noNSorNS(id)
-		if h.cfg.UseHeading != 0 {
+		if h.cfg.UseHeading != 0 && text != "" {
 			if page, err := h.cfg.Renderer.Render(ctx, h.renderContext(id), text); err == nil {
 				if heading := firstHeading(page.Body); heading != "" {
 					title = heading
@@ -322,6 +324,10 @@ func renderAtomFeed(h *Handler, base string, entries []feedEntry, atom1 bool, ns
 		if i := strings.IndexByte(name, '('); i >= 0 {
 			name = strings.TrimSpace(name[:i])
 		}
+		summary := ""
+		if e.Body != "" {
+			summary = "        <summary>" + e.Body + "</summary>\n"
+		}
 		if atom1 {
 			fmt.Fprintf(&b, `    <entry>
         <title>%s</title>
@@ -332,9 +338,8 @@ func renderAtomFeed(h *Handler, base string, entries []feedEntry, atom1 bool, ns
         <author>
             <name>%s</name>
         </author>
-        <summary>%s</summary>
-    </entry>
-`, hsc(e.Title), e.Link, feedDate(e.Date), feedDate(e.Date), e.Link, name, e.Body)
+%s    </entry>
+`, hsc(e.Title), e.Link, feedDate(e.Date), feedDate(e.Date), e.Link, name, summary)
 		} else {
 			fmt.Fprintf(&b, `    <entry>
         <title>%s</title>
@@ -346,9 +351,8 @@ func renderAtomFeed(h *Handler, base string, entries []feedEntry, atom1 bool, ns
         <author>
             <name>%s</name>
         </author>
-        <summary>%s</summary>
-    </entry>
-`, hsc(e.Title), e.Link, feedDate(e.Date), feedDate(e.Date), feedDate(e.Date), e.Link, name, e.Body)
+%s    </entry>
+`, hsc(e.Title), e.Link, feedDate(e.Date), feedDate(e.Date), feedDate(e.Date), e.Link, name, summary)
 		}
 	}
 	b.WriteString("</feed>\n")

@@ -11,9 +11,10 @@
         <description></description>
         <link>http://127.0.0.1:8899/</link>
         <image rdf:resource="http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg" />
-       <dc:date>2026-12-05T00:00:26+00:00</dc:date>
+       <dc:date>2026-12-05T02:29:32+00:00</dc:date>
         <items>
             <rdf:Seq>
+                <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=wiki:simple&amp;rev=1796434067&amp;do=diff"/>
                 <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff"/>
             </rdf:Seq>
         </items>
@@ -23,6 +24,14 @@
         <link>http://127.0.0.1:8899/</link>
         <url>http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg</url>
     </image>
+    <item rdf:about="http://127.0.0.1:8899/doku.php?id=wiki:simple&amp;rev=1796434067&amp;do=diff">
+        <dc:format>text/html</dc:format>
+        <dc:date>2026-12-05T01:27:47+00:00</dc:date>
+        <dc:creator>Anonymous (anonymous@undisclosed.example.com)</dc:creator>
+        <title>simple - created - external edit</title>
+        <link>http://127.0.0.1:8899/doku.php?id=wiki:simple&amp;rev=1796434067&amp;do=diff</link>
+        <description></description>
+    </item>
     <item rdf:about="http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff">
         <dc:format>text/html</dc:format>
         <dc:date>2026-12-04T15:06:37+00:00</dc:date>

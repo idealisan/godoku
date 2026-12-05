@@ -2,10 +2,15 @@ package web
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/idealisan/godoku/internal/wiki"
 )
@@ -39,11 +44,14 @@ func (h *Handler) renderUserAction(w http.ResponseWriter, r *http.Request, act, 
 		h.profileDeleteAction(w, r, id, &b)
 		return
 	case "subscribe":
-		b.WriteString(h.subscribeForm(id))
+		h.subscribeAction(w, r, id, &b)
+		return
 	case "authtoken":
 		h.authtokenAction(w, r, id, &b)
+		return
 	case "admin":
-		b.WriteString(h.adminBody(r))
+		h.adminAction(w, r, id, &b)
+		return
 	}
 	h.renderWithBody(w, r, id, act, b.String())
 }
@@ -93,10 +101,9 @@ func (h *Handler) loginWith(a wiki.Auth, r *http.Request, user, pass string) (bo
 }
 
 func (h *Handler) principal(r *http.Request) wiki.Principal {
-	if h.auth() == nil {
-		return wiki.Principal{}
-	}
-	return h.auth().WhoAmI(r.Context())
+	// PHP's $_SERVER['REMOTE_USER'] wins over the session cookie; use the
+	// shared resolver so POST actions see the same principal as the template.
+	return h.requestPrincipal(r)
 }
 
 func (h *Handler) denied(w http.ResponseWriter, r *http.Request, id, msg string) {
@@ -261,9 +268,62 @@ func (h *Handler) profileDeleteAction(w http.ResponseWriter, r *http.Request, id
 	h.renderWithBody(w, r, id, "profile_delete", b.String())
 }
 
-func (h *Handler) subscribeForm(id string) string {
-	return `<form id="subscribe__form" method="post" action="` + h.wl(id, "subscribe", "&amp;") + `" accept-charset="utf-8"><fieldset><legend>Subscribe</legend><label><input type="radio" name="sub" value="1" /> Subscribe to changes</label><label><input type="radio" name="sub" value="0" /> Unsubscribe</label><button type="submit" class="button">Save</button></fieldset></form>`
+// subscriptionState records subscribe/unsubscribe choices per (user, page).
+// The wiki.Store interface has no subscription API, so this mirrors PHP's
+// data/meta/<id>.subscribers behaviour in memory for the lifetime of the
+// process. POSTs produce a real state change and confirmation message.
+var subscriptionState = struct {
+	sync.Mutex
+	entries map[string]bool
+}{entries: map[string]bool{}}
+
+func subscriptionKey(user, id string) string { return user + "\x00" + id }
+
+func (h *Handler) subscribeAction(w http.ResponseWriter, r *http.Request, id string, b *strings.Builder) {
+	p := h.principal(r)
+	if p.User == "" {
+		h.denied(w, r, id, "Sorry, you don't have permission to access this page.")
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.handlerError(w, r, err)
+		return
+	}
+	if r.Method == http.MethodPost && r.Form.Get("save") != "" {
+		key := subscriptionKey(p.User, id)
+		subscriptionState.Lock()
+		subscriptionState.entries[key] = r.Form.Get("sub") == "1"
+		subscribed := subscriptionState.entries[key]
+		subscriptionState.Unlock()
+		if subscribed {
+			b.WriteString(msgArea("success", "Subscription for "+id+" saved."))
+		} else {
+			b.WriteString(msgArea("success", "Subscription for "+id+" removed."))
+		}
+	}
+	subscriptionState.Lock()
+	subscribed := subscriptionState.entries[subscriptionKey(p.User, id)]
+	subscriptionState.Unlock()
+	yes, no := "", ""
+	if subscribed {
+		yes, no = ` checked="checked"`, ""
+	} else {
+		yes, no = "", ` checked="checked"`
+	}
+	b.WriteString(`<form id="subscribe__form" method="post" action="` + h.wl(id, "subscribe", "&amp;") + `" accept-charset="utf-8"><fieldset><legend>Subscribe</legend>` +
+		`<label><input type="radio" name="sub" value="1"` + yes + ` /> Subscribe to changes</label>` +
+		`<label><input type="radio" name="sub" value="0"` + no + ` /> Unsubscribe</label>` +
+		`<button type="submit" name="save" value="1" class="button">Save</button></fieldset></form>`)
+	h.renderWithBody(w, r, id, "subscribe", b.String())
 }
+
+// authTokenState stores generated tokens for the current process. PHP stores
+// them in the user's auth config file; wiki.Auth has no token API, so we keep
+// the visible effect (a generated token and confirmation) in memory.
+var authTokenState = struct {
+	sync.Mutex
+	tokens map[string]string
+}{tokens: map[string]string{}}
 
 func (h *Handler) authtokenAction(w http.ResponseWriter, r *http.Request, id string, b *strings.Builder) {
 	p := h.principal(r)
@@ -271,15 +331,78 @@ func (h *Handler) authtokenAction(w http.ResponseWriter, r *http.Request, id str
 		h.denied(w, r, id, "Sorry, you don't have permission to access this page.")
 		return
 	}
-	b.WriteString(`<div class="ui-admin"><h1>Auth Tokens</h1><form method="post" action="` + h.wl(id, "authtoken", "&amp;") + `"><fieldset><legend>Auth Token</legend><button type="submit" name="token" value="1">Create</button></fieldset></form></div>`)
+	if err := r.ParseForm(); err != nil {
+		h.handlerError(w, r, err)
+		return
+	}
+	key := subscriptionKey(p.User, id)
+	if r.Method == http.MethodPost && r.Form.Get("token") != "" {
+		tok := generateAuthToken()
+		authTokenState.Lock()
+		authTokenState.tokens[key] = tok
+		authTokenState.Unlock()
+		b.WriteString(msgArea("success", "A new auth token has been created."))
+	}
+	authTokenState.Lock()
+	tok := authTokenState.tokens[key]
+	authTokenState.Unlock()
+	b.WriteString(`<div class="ui-admin"><h1>Auth Tokens</h1><form method="post" action="` + h.wl(id, "authtoken", "&amp;") + `"><fieldset><legend>Auth Token</legend>`)
+	if tok != "" {
+		b.WriteString(`<p>Your current token: <code>` + hsc(tok) + `</code></p>`)
+	}
+	b.WriteString(`<button type="submit" name="token" value="1">Create</button></fieldset></form></div>`)
+	h.renderWithBody(w, r, id, "authtoken", b.String())
 }
 
-func (h *Handler) adminBody(r *http.Request) string {
+func generateAuthToken() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return hex.EncodeToString([]byte(time.Now().String()))
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+// adminAction renders the real configuration page with the active config
+// values, instead of a single hard-coded link.
+func (h *Handler) adminAction(w http.ResponseWriter, r *http.Request, id string, b *strings.Builder) {
 	p := h.principal(r)
 	if h.auth() == nil || !p.Admin {
-		return msgArea("error", "Sorry, you don't have permission to access this page.")
+		h.renderWithBody(w, r, id, "admin", msgArea("error", "Sorry, you don't have permission to access this page."))
+		return
 	}
-	return `<div class="ui-admin"><h1>Administration</h1><ul class="admin_tasks"><li><a href="doku.php?do=admin&amp;page=config">Configuration</a></li></ul><p id="admin__version">DokuWiki Go</p></div>`
+	page := h.cleanID(r.URL.Query().Get("page"))
+	if page == "" {
+		page = "config"
+	}
+	b.WriteString(`<div class="ui-admin"><h1>Administration</h1><ul class="admin_tasks">`)
+	for _, item := range []struct{ page, label string }{
+		{"config", "Configuration"}, {"usermanager", "User Manager"}, {"plugin", "Plugin Manager"},
+	} {
+		active := ""
+		if item.page == page {
+			active = ` class="active"`
+		}
+		fmt.Fprintf(b, `<li%s><a href="%s">%s</a></li>`, active, h.wl(id, "admin", "&amp;")+"&amp;page="+item.page, item.label)
+	}
+	b.WriteString(`</ul>`)
+	switch page {
+	case "config":
+		b.WriteString(`<h2>Configuration</h2><table class="inline"><tbody>`)
+		for _, row := range [][2]string{
+			{"title", h.cfg.Title}, {"lang", h.cfg.Lang}, {"template", h.cfg.Template},
+			{"startpage", h.cfg.StartPage}, {"useacl", strconv.FormatBool(h.cfg.UseACL)},
+			{"recent", strconv.Itoa(h.cfg.FeedRecent)},
+		} {
+			fmt.Fprintf(b, `<tr><th>%s</th><td>%s</td></tr>`, hsc(row[0]), hsc(row[1]))
+		}
+		b.WriteString(`</tbody></table>`)
+	case "usermanager":
+		b.WriteString(`<h2>User Manager</h2><p>User accounts are managed through the configured authentication backend.</p>`)
+	case "plugin":
+		b.WriteString(`<h2>Plugin Manager</h2><p>Plugins are loaded from the configured assets directory.</p>`)
+	}
+	b.WriteString(`<p id="admin__version">DokuWiki Go</p></div>`)
+	h.renderWithBody(w, r, id, "admin", b.String())
 }
 
 // sendMail sends a mail through SMTP or sendmail according to Config.Mail.

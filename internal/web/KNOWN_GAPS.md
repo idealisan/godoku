@@ -74,3 +74,15 @@
    能产生插件输出，其余报告 PHP 等价的未处理消息。
 3. **邮件发送依赖外部传输**：未提供 SMTP/sendmail 时不实际投递，只返回
    PHP 等价错误提示；这与 PHP 参考环境（无 MTA）的行为一致。
+ 4. **diff 为可行的 LCS 行级差异**：已实现真实 LCS 行级 diff、diffoptions、
+    版本选择与 "no way to compare" 提示；PHP 的 `WordLevelDiff` 会在词级
+    插入 `<wbr>` 软换行，本实现按整行输出，因此不是逐字节一致。
+ 5. **export_xhtml 仅输出 body**：`export_xhtmlbody` 与 PHP 逐字节一致（纯
+    body）；`export_xhtml` 的最小 HTML 外壳尚未实现，当前同样只输出 body。
+ 6. **订阅/令牌状态为进程内存**：`wiki.Store`/`wiki.Auth` 没有订阅与令牌的
+    持久化接口，POST 会在当前进程产生真实状态变化与确认消息，但不写入
+    `data/meta/*.subscribers` 或用户配置文件。
+ 7. **静态资源细节**：CSS/JS 压缩子集、404 体与 Content-Type charset 已对齐
+    PHP；GIF trailer (`0x3b`) 正确。跨包 `internal/adapters/integration_test.go`
+    仍使用 `reLock` 归一化锁指示器字段（本轮只改 `internal/web/**`，需由
+    协调者在其他分支移除）。
