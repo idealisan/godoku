@@ -510,15 +510,18 @@ func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.
 	if !found {
 		return "", filePath, ""
 	}
-	_ = mod
-	// Derive the editor from page metadata. wiki.Store.PageInfo does not
-	// expose meta, so read it through the optional MetaStore adapter: a store
-	// that implements both interfaces provides PHP-compatible authors.
+	// PHP pageinfo() only trusts meta['last_change'] when its date still
+	// matches the page's file mtime. If it is stale or false it clears the
+	// cached revinfo, leaving INFO['editor'] empty ("(external edit)") even
+	// when current.user/creator are populated in the meta file.
+	metaInvalid := false
 	if ms, ok := h.cfg.Store.(interface {
 		ReadMeta(context.Context, wiki.PageID) (wiki.Metadata, error)
 	}); ok {
 		if meta, err := ms.ReadMeta(ctx, wiki.PageID(id)); err == nil {
-			if meta.User != "" {
+			if meta.LastChange == 0 || meta.LastChange != mod.Unix() {
+				metaInvalid = true
+			} else if meta.User != "" {
 				editor = meta.User
 			} else if meta.Creator != "" {
 				editor = meta.Creator
@@ -528,8 +531,9 @@ func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.
 	// PHP's INFO['editor'] is $revinfo['user'] ?: $revinfo['ip'], where an
 	// external edit has no user. tpl_pageinfo() prints "(external edit)" when
 	// editor is empty (e.g. the first render of a feed page writes its
-	// changelog line only after basicinfo() has already run).
-	if editor == "" {
+	// changelog line only after basicinfo() has already run). When the meta
+	// cache was invalidated, revinfo is false and no IP fallback is attempted.
+	if editor == "" && !metaInvalid {
 		if withIP, ok := h.cfg.Store.(interface{ ChangelogIP(string) string }); ok {
 			editor = withIP.ChangelogIP(id)
 		}
@@ -687,6 +691,9 @@ const (
 	// mtimes of conf/dokuwiki.php, conf/local.php, conf/local.protected.php and
 	// conf/tpl/dokuwiki/style.ini) captured from the reference installation.
 	embeddedTCSSeed = "4bfc33620f7172e07ce8577a7424e363"
+	// Same cascade as embeddedTCSSeed, but without the "58" updateVersion
+	// prefix (detail.php does not define it).
+	embeddedDetailTCSSeed = "62137f97d8fcb6e409eae5eaea790bea"
 )
 
 // phpJquerySeed mirrors inc/confutils.php getCdnUrls():
@@ -732,6 +739,22 @@ func (h *Handler) phpConfDir() string {
 		return filepath.Join(root, "conf")
 	}
 	return ""
+}
+
+// phpDetailTseed mirrors tpl_metaheaders() when lib/exe/detail.php is the
+// entry point: $updateVersion (set only in doku.php) is undefined, so the
+// seed is md5 of the config cascade mtimes without the "58" prefix.
+func (h *Handler) phpDetailTseed() string {
+	confDir := h.phpConfDir()
+	if confDir == "" {
+		return embeddedDetailTCSSeed
+	}
+	var b strings.Builder
+	for _, name := range []string{"dokuwiki.php", "local.php", "local.protected.php"} {
+		b.WriteString(fileMtimeString(filepath.Join(confDir, name)))
+	}
+	b.WriteString(fileMtimeString(filepath.Join(confDir, "tpl", h.cfg.Template, "style.ini")))
+	return md5Seed(b.String())
 }
 
 func fileMtimeString(path string) string {
@@ -815,9 +838,9 @@ func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act
 		pageID: id, title: id, body: body,
 		exists: found, modified: modTime, editor: editor, filePath: filePath, lockedBy: lockedBy,
 		rev: r.URL.Query().Get("rev"), loggedIn: principal.User != "", principal: principal,
-		sectok: h.securityToken(r),
+		sectok:      h.securityToken(r),
 		searchQuery: r.URL.Query().Get("q"),
-		now:    h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
+		now:         h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
 	}
 	for _, opt := range opts {
 		opt(&model)

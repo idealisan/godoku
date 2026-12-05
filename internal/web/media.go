@@ -1,19 +1,19 @@
 package web
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"encoding/hex"
-	"fmt"
 	"image"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"net/http"
-	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
@@ -145,7 +145,7 @@ func (h *Handler) serveFetch(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveDetail implements /lib/exe/detail.php: the media detail HTML page
-// wraps the image in the normal DokuWiki page shell.
+// wraps the image in the template's dedicated detail shell.
 func (h *Handler) serveDetail(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	media := q.Get("media")
@@ -161,16 +161,96 @@ func (h *Handler) serveDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var body strings.Builder
-	_, err := h.cfg.Store.ReadMedia(r.Context(), id, 0)
+	d := &detailModel{mediaID: id, fileName: noNSorNS(id)}
+	mediaData, err := h.cfg.Store.ReadMedia(r.Context(), id, 0)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
-		body.WriteString(msgArea("error", "File not found"))
+		d.error = "File not found"
 	} else {
-		src := h.basePath() + "lib/exe/fetch.php?media=" + url.QueryEscape(id)
-		fmt.Fprintf(&body, `<div class="imgdetail"><a href="%s"><img src="%s" class="media" alt="%s" /></a><div class="filename">%s</div></div>`, src, src, hsc(id), hsc(id))
+		info, infoErr := h.cfg.Store.MediaInfo(r.Context(), id, 0)
+		if infoErr != nil || info.ModTime == 0 {
+			info.ModTime = time.Now().Unix()
+			info.Size = int64(len(mediaData))
+			info.Mime, _ = h.mediaMIME(id)
+		}
+		d.date = time.Unix(info.ModTime, 0).UTC()
+		d.niceSize = niceMediaSize(info.Size)
+		d.format = mediaFormat(info.Mime, id)
+		d.width, d.height = mediaDimensions(r.Context(), h.cfg.Store, id)
+		// PHP builds these with '&' separators and hsc() escapes them once.
+		d.origURL = h.basePath() + "lib/exe/fetch.php?cache=&media=" + id
+		tok := mediaToken(id, "900", "700", h.cfg.MediaSalt)
+		d.scaledURL = h.basePath() + "lib/exe/fetch.php?cache=&w=900&h=700&fit=1&tok=" + tok + "&media=" + id
+		// PHP's metadata index is not built in this environment, so no
+		// references are found (matching the reference detail page).
+		d.references = nil
 	}
-	h.renderWithBody(w, r, pageID, "detail", body.String(), withTitleID(id))
+	h.renderWithBody(w, r, pageID, "detail", "", withTitleID(id), withDetail(d))
+}
+
+// withDetail attaches the media detail model to the template.
+func withDetail(d *detailModel) bodyOption {
+	return func(m *templateModel) { m.detailModel = d }
+}
+
+// mediaFormat returns the human-readable image format DokuWiki shows in the
+// detail metadata list (the "Format:" row).
+func mediaFormat(mime, id string) string {
+	switch strings.ToLower(strings.TrimPrefix(filepath.Ext(id), ".")) {
+	case "png":
+		return "PNG"
+	case "jpg", "jpeg":
+		return "JPEG"
+	case "gif":
+		return "GIF"
+	case "svg":
+		return "SVG"
+	case "webp":
+		return "WebP"
+	case "bmp":
+		return "BMP"
+	case "tif", "tiff":
+		return "TIFF"
+	}
+	switch mime {
+	case "image/png":
+		return "PNG"
+	case "image/jpeg":
+		return "JPEG"
+	case "image/gif":
+		return "GIF"
+	}
+	return strings.ToUpper(strings.TrimPrefix(filepath.Ext(id), "."))
+}
+
+// niceMediaSize mirrors JpegMeta._parseFileInfo(): sizes below 1 KiB are
+// shown in bytes, otherwise the size is rounded to whole KiB/MiB.
+func niceMediaSize(size int64) string {
+	switch {
+	case size < 1024:
+		return strconv.FormatInt(size, 10) + "B"
+	case size < 1024*1024:
+		return strconv.FormatInt((size+512)/1024, 10) + "KB"
+	case size < 1024*1024*1024:
+		return strconv.FormatInt((size+512*1024)/(1024*1024), 10) + "MB"
+	default:
+		return strconv.FormatInt(size, 10) + "B"
+	}
+}
+
+// mediaDimensions returns the intrinsic width and height of an image. The
+// store exposes the raw media bytes through ReadMedia, which Go's image
+// decoders can inspect even when the file is not a JPEG.
+func mediaDimensions(ctx context.Context, store wiki.Store, id string) (int, int) {
+	data, err := store.ReadMedia(ctx, id, 0)
+	if err != nil {
+		return 0, 0
+	}
+	cfg, _, err := image.DecodeConfig(strings.NewReader(string(data)))
+	if err != nil {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
 }
 
 func stripControl(s string) string {
