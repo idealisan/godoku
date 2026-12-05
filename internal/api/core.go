@@ -222,6 +222,7 @@ func sGetPageHTML(ctx context.Context, args []Value, strict bool) (Value, error)
 	// html_secedit() button replacement only happens in the UI template).
 	// Set the renderer to API mode when it supports it; otherwise post-process
 	// the body to the same shape.
+	apiFootnotesStartAtOne(s)
 	rc := wiki.DefaultRenderContext()
 	rc.PageID = id
 	rc.BaseURL = s.Config.BaseURL
@@ -348,8 +349,10 @@ func sGetPageHistory(ctx context.Context, args []Value) (Value, error) {
 	}
 	items := make([]Value, 0, limit)
 	skipped := int64(0)
-	for i := len(revs) - 1; i >= 0; i-- {
-		r := revs[i]
+	// Store.ListRevisions returns entries newest-first; PHP's
+	// PageChangeLog::getRevisions() also returns newest-first. Do not
+	// reverse here (D#4).
+	for _, r := range revs {
 		if r.Rev == 0 {
 			continue
 		}
@@ -610,10 +613,16 @@ func sGetRecentPageChanges(ctx context.Context, args []Value) (Value, error) {
 		sort.SliceStable(entries, func(i, j int) bool { return entries[i].Date > entries[j].Date })
 	}
 	items := make([]Value, 0)
+	// getRecentsSince() keeps only the newest change per page (D#10).
+	seen := make(map[string]bool)
 	for _, e := range entries {
 		if e.Date < timestamp {
 			continue
 		}
+		if seen[e.ID] {
+			continue
+		}
+		seen[e.ID] = true
 		items = append(items, changeValue(e.ID, wiki.Revision{
 			Rev: e.Date, User: e.User, IP: e.IP, Sum: e.Summary, Type: e.Type, Size: e.SizeChange,
 		}))
@@ -1003,9 +1012,9 @@ func sLegacyACLCheck(ctx context.Context, args []Value) (Value, error) {
 	return sACLCheck(ctx, normalized)
 }
 
-// sLogin mirrors ApiCore::login(): it delegates credential verification to
-// wiki.Auth and returns 1 on success, 0 on failure. Without an auth backend
-// (or with useacl=0) PHP returns 0, which is what we do here too.
+// sLogin mirrors ApiCore::login(): with ACL enabled PHP returns a boolean
+// (true on success, false on failure). Without useacl or without an auth
+// backend PHP returns the integer 0.
 func sLogin(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
@@ -1020,10 +1029,7 @@ func sLogin(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	if ok {
-		return Int(1), nil
-	}
-	return Int(0), nil
+	return Bool(ok), nil
 }
 
 // sLogoff mirrors ApiCore::logoff(): 1 when an auth backend is available,

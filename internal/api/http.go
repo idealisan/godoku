@@ -53,6 +53,12 @@ func writeRPCResponse(w http.ResponseWriter, r *http.Request, status int, conten
 	// All headers must be set before WriteHeader: Go snapshots them when the
 	// status line is written, so setting them afterwards silently drops them.
 	w.Header().Set("Connection", "close")
+	// PHP's default_charset appends ";charset=UTF-8" to text/* responses.
+	// Go canonicalises the field name to "Content-Type" on the wire; PHP
+	// sends "Content-type" (the HTTP field name is case-insensitive).
+	if strings.HasPrefix(contentType, "text/") && !strings.Contains(contentType, ";") {
+		contentType += ";charset=UTF-8"
+	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Date", currentHTTPTime())
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
@@ -81,7 +87,9 @@ func (s *Server) serveXMLRPC(w http.ResponseWriter, r *http.Request) {
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
 		ct = ct[:i]
 	}
-	ct = strings.ToLower(strings.TrimSpace(ct))
+	// PHP's XmlRpcServer::serve() only does explode(';') + strtolower(),
+	// without trimming whitespace.
+	ct = strings.ToLower(ct)
 	if ct != "text/xml" && ct != "application/xml" {
 		body := []byte(xmlFaultResponse(faultBadRequest, "XML-RPC server only accepts XML requests"))
 		writeRPCResponse(w, r, http.StatusOK, "text/xml", body)

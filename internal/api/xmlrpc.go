@@ -50,20 +50,36 @@ func parseXMLCall(r io.Reader) (xmlCall, error) {
 	if 2*ixrElementLimit < strings.Count(string(data), "<") {
 		return xmlCall{}, &XMLRPCError{faultParseError, "parse error. not well formed"}
 	}
-	var doc struct {
-		XMLName xml.Name `xml:"methodCall"`
-		Method  string   `xml:"methodName"`
-		Params  []struct {
-			Value xmlValueNode `xml:"value"`
-		} `xml:"params>param"`
+	// IXR\Message\Message::parse() first parses the document with a generic
+	// element handler. A well-formed document with a root of methodResponse
+	// or fault is a valid message that fails the later methodCall check
+	// (-32600); only genuine XML syntax errors are parse errors (-32700).
+	var root struct {
+		XMLName xml.Name
 	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = true
-	if err := dec.Decode(&doc); err != nil {
+	if err := dec.Decode(&root); err != nil {
 		return xmlCall{}, &XMLRPCError{faultParseError, "parse error. not well formed"}
 	}
-	if doc.XMLName.Local != "methodCall" {
+	switch root.XMLName.Local {
+	case "methodCall":
+	case "methodResponse", "fault":
 		return xmlCall{}, &XMLRPCError{faultInvalidRPC, "server error. invalid xml-rpc. not conforming to spec. Request must be a methodCall"}
+	default:
+		return xmlCall{}, &XMLRPCError{faultParseError, "parse error. not well formed"}
+	}
+
+	var doc struct {
+		Method string `xml:"methodName"`
+		Params []struct {
+			Value xmlValueNode `xml:"value"`
+		} `xml:"params>param"`
+	}
+	dec = xml.NewDecoder(bytes.NewReader(data))
+	dec.Strict = true
+	if err := dec.Decode(&doc); err != nil {
+		return xmlCall{}, &XMLRPCError{faultParseError, "parse error. not well formed"}
 	}
 	call := xmlCall{Method: strings.TrimSpace(doc.Method)}
 	for _, p := range doc.Params {
