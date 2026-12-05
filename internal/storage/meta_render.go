@@ -83,9 +83,11 @@ func renderMeta(id string, text string, pageExists func(string) bool) renderedMe
 		cleaned = append(cleaned, line)
 	}
 	_ = plainLines
-	abstract := strings.Join(cleaned, "\n\n")
+	// PHP's metadata renderer keeps paragraph breaks as they appear in the
+	// source (one blank line between paragraphs), not two newlines per line.
+	abstract := strings.Join(cleaned, "\n")
 	if rm.Title != "" {
-		abstract = rm.Title + "\n\n" + abstract
+		abstract = rm.Title + "\n" + abstract
 	}
 	if len([]rune(abstract)) > 500 {
 		abstract = string([]rune(abstract)[:500]) + "…"

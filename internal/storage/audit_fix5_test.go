@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,6 +106,100 @@ func TestConcurrentWriteSamePage(t *testing.T) {
 		if !strings.HasPrefix(text, "version ") {
 			t.Errorf("ReadRevision(%d) = %q, want an archived version", rev.Rev, text)
 		}
+	}
+}
+
+// TestFirstCreateMetaPHPColden verifies that a first page write produces
+// exactly the .meta bytes of the real PHP DokuWiki reference. The golden was
+// generated with testdata/firstcreate/generate.php; the creation date is
+// pinned because PHP uses filectime(), which cannot be set portably.
+func TestFirstCreateMetaPHPGolden(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := s.WritePage(ctx, "test:golden", "line1\nline2\n",
+		wiki.PageEdit{Timestamp: 1796401695, Summary: "created - external edit"}); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the real creation timestamp with the pinned golden value so the
+	// rest of the file can be compared byte-for-byte.
+	metaPath, _ := s.metaPath("test:golden", ".meta")
+	data := mustRead(t, metaPath)
+	root, err := DecodePHPSerialize(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{"current", "persistent"} {
+		date := phpArraySet(root.Get(scope).Get("date"), phpString("created"), phpInt(1796400000))
+		root = phpArraySet(root, phpString(scope), phpArraySet(root.Get(scope), phpString("date"), date))
+	}
+
+	want := string(mustRead(t, filepath.Join("testdata", "firstcreate", "meta.php.golden")))
+	if got := string(EncodePHPSerialize(root)); got != want {
+		t.Errorf("first-create meta bytes differ\n got: %s\nwant: %s", got, want)
+	}
+	// The golden must be valid PHP: date,last_change,user,creator,internal,
+	// description,relation in that order; no empty tableofcontents array.
+	cur := root.Get("current")
+	if !cur.Get("date").Has("created") || !cur.Get("date").Has("modified") {
+		t.Errorf("current.date = %v, want created+modified", cur.Get("date").Keys)
+	}
+	if got := len(cur.Keys); got != 7 {
+		t.Errorf("current has %d keys, want 7", got)
+	}
+	if cur.Get("description").Has("tableofcontents") {
+		t.Error("empty tableofcontents key written")
+	}
+}
+
+// TestFirstCreateAttic verifies PHP's saveOldRevision() behaviour on create:
+// the just-written current content is also archived in data/attic at the
+// changelog revision timestamp.
+func TestFirstCreateAttic(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const rev = int64(1796401695)
+	if err := s.WritePage(ctx, "test:golden", "line1\nline2\n",
+		wiki.PageEdit{Timestamp: rev, Summary: "created - external edit"}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := s.atticPath("test:golden", rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(path, ".gz") {
+		t.Fatalf("attic path = %q, want .gz", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	text, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(text) != "line1\nline2\n" {
+		t.Errorf("attic content = %q, want line1\\nline2\\n", text)
+	}
+	// Compare against the real PHP-generated attic for byte parity.
+	wantGz := mustRead(t, filepath.Join("testdata", "firstcreate", "attic.php.golden.gz"))
+	if !bytes.Equal(data, wantGz) {
+		t.Errorf("attic gzip bytes differ: got %d bytes, want %d", len(data), len(wantGz))
+	}
+	if text, err := s.ReadRevision(ctx, "test:golden", rev); err != nil || text != "line1\nline2\n" {
+		t.Errorf("ReadRevision(%d) = %q, %v", rev, text, err)
 	}
 }
 
