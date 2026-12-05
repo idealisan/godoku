@@ -37,6 +37,7 @@
 - `internal/adapters/` — 把上述各层桥接/组装起来的适配器与集成测试
 - `cmd/godoku/` — 可执行 HTTP 服务
 - `docs/ROADMAP.md` — 兼容性路线图与分工
+- `docs/KNOWN_GAPS.md` — 跨层已知差距汇总
 
 ## 开发方式
 
@@ -81,13 +82,30 @@ go run ./cmd/godoku \
 
 ## 开发状态
 
-四个兼容层（存储、解析、远程 API、Web 模板）均已实现，集成层完成了：
+四个兼容层（存储、解析、远程 API、Web 模板）均已实现；认证层实现 PHP 兼容的
+`auth_isMember` / `auth_aclcheck_cb` / `WhoAmI` / PassHash / cookie 加密 / 用户管理。
+集成层完成了：
 
-- `wiki.Auth`：PHP `auth_isMember` / `auth_aclcheck_cb` / `WhoAmI` 语义，golden 值由 PHP 参考生成并逐条验证。
-- 统一 `SiteConfig`：所有站点配置从 cmd 经 adapters 贯穿到各层，消除硬编码。
+- 统一 `site.Config`：站点配置从 cmd 经 adapters 贯穿到各层；默认值对齐 PHP
+  `conf/dokuwiki.php`（`remote=0`、`remoteuser='!!not set!!'`、`recent=20`、
+  `useheading=0`、`sitemap=0`、`securitysalt` 为空时读取 `data/meta/_htcookiesalt2`）。
+  `version` 默认由 Go 构建信息（VCS revision/date）生成，避免固定 `Git unknown`。
+- `cmd/godoku` 全 flag 化（含 `-recent`、`-useheading`、`-sitemap`、`-salt`、
+  `-metadir`、`-remote`、`-remote-user`、`-version`），启动时校验配置。
 - `ParserRenderer` 使用 per-request `wiki.RenderContext`，`WebStore` 用 `PageInfo` 一次取 mtime。
-- 端到端测试经 cmd 的 mux 发 Web + XML-RPC/JSON-RPC 请求，逐字节比对 golden，覆盖 putPage 后的 meta/changelog、鉴权链与 clean URL。
-- CI 检出 `dokuwiki/dokuwiki` 参考仓库并设置 `GODOKU_REF_DATA`，集成测试缺数据时直接失败，不再静默跳过。
+- server 请求入口用 `wiki.Auth.RestorePrincipalFromRequest` 恢复 principal 并写入
+  context（cookie + REMOTE_USER/SSO），web 与 API 层读取同一 context；
+  `api.Config.Superuser`/`IsAdmin` 由 server 传递以启用 admin gate。
+- 端到端测试经 cmd 的 mux 发 Web + XML-RPC/JSON-RPC 请求，逐字节比对 golden，
+  覆盖 putPage 后的 meta/changelog、版本历史顺序、admin createUser、REMOTE_USER
+  登录页面、fetch.php 资源引用与 clean URL。
+- CI 检出 `dokuwiki/dokuwiki` 参考仓库并设置 `GODOKU_REF_ROOT`/`GODOKU_REF_DATA`，
+  安装 PHP 扩展，集成测试缺数据时直接失败，不再静默跳过。
+
+**已知限制**：各层仍有未消除的字节级差距（CSS/JS 压缩为轻量实现、插件 action 仅注册表、
+全文搜索片段窗口、media 上传钩子、外部 feed 实时抓取依赖网络等），详见
+`docs/KNOWN_GAPS.md` 与各包内 `KNOWN_GAPS.md`。当前尚不能宣称对任意 DokuWiki 站点
+完全即插即用。
 
 ## 严格 HTML 字节一致性
 

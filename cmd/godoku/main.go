@@ -27,7 +27,8 @@ func main() {
 	flag.StringVar(&cfg.Lang, "lang", cfg.Lang, "wiki language")
 	flag.StringVar(&cfg.Direction, "direction", cfg.Direction, "HTML text direction (ltr or rtl)")
 	flag.StringVar(&cfg.Template, "template", cfg.Template, "wiki template")
-	flag.StringVar(&cfg.SecuritySalt, "salt", cfg.SecuritySalt, "security salt used for media tokens")
+	flag.StringVar(&cfg.SecuritySalt, "salt", cfg.SecuritySalt, "security salt used for media tokens (default: read data/meta/_htcookiesalt2)")
+	flag.StringVar(&cfg.MetaDir, "metadir", "", "data/meta directory containing _htcookiesalt2 (default: <data>/meta)")
 	flag.BoolVar(&cfg.UseACL, "useacl", cfg.UseACL, "enable ACL checks")
 	flag.StringVar(&cfg.Superuser, "superuser", cfg.Superuser, "comma separated superuser rules")
 	flag.StringVar(&cfg.Manager, "manager", cfg.Manager, "comma separated manager rules")
@@ -50,6 +51,10 @@ func main() {
 	flag.IntVar(&cfg.TOPTocLevel, "toptoclevel", cfg.TOPTocLevel, "TOC top level")
 	flag.IntVar(&cfg.MaxTocLevel, "maxtoclevel", cfg.MaxTocLevel, "TOC max level")
 	flag.IntVar(&cfg.TocMinHeads, "tocminheads", cfg.TocMinHeads, "minimum headings to build a TOC")
+	flag.IntVar(&cfg.Recent, "recent", cfg.Recent, "number of recent changes shown (PHP $conf['recent'])")
+	flag.BoolVar(&cfg.UseHeading, "useheading", cfg.UseHeading, "use a page's first heading as its display name (PHP $conf['useheading'])")
+	flag.IntVar(&cfg.Sitemap, "sitemap", cfg.Sitemap, "sitemap generation interval in days, 0 disables (PHP $conf['sitemap'])")
+	flag.StringVar(&cfg.FeedType, "feed-type", cfg.FeedType, "feed type for feed.php (rss, rss1, rss2, atom, atom1)")
 	flag.Parse()
 
 	if *addr == "" {
