@@ -1,6 +1,8 @@
 package storage
 
 import (
+	"bytes"
+	"os"
 	"testing"
 )
 
@@ -23,3 +25,14 @@ func TestTmpSnippetUnicode(t *testing.T) {
 	want := "Visit <strong class=\"search_hit\">İstanbul</strong> then <strong class=\"search_hit\">İzmir</strong> for a holiday.\n"
 	if got != want { t.Errorf("snippet:\n got %q\nwant %q", got, want) }
 }
+
+func TestTmpGzipGolden(t *testing.T) {
+	src, err := os.ReadFile("testdata/reference/pages/wiki/syntax.txt")
+	if err != nil { t.Fatal(err) }
+	got, err := phpGzipCompress(src)
+	if err != nil { t.Fatal(err) }
+	want, err := os.ReadFile("testdata/reference/attic/wiki/syntax.1796396797.txt.gz")
+	if err != nil { t.Fatal(err) }
+	if !bytes.Equal(got, want) { t.Errorf("gzip bytes differ: got %d want %d, first diff at %d", len(got), len(want), firstDiff(got, want)) }
+}
+func firstDiff(a, b []byte) int { for i:=0;i<len(a)&&i<len(b);i++ { if a[i]!=b[i] { return i } }; return -1 }

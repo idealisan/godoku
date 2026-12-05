@@ -853,23 +853,17 @@ func (s *Store) writeAttic(id wiki.PageID, rev int64, text []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
 	}
-	// PHP uses gzopen(..., "wb9") which emits a gzip stream with mtime=0 and
-	// an empty FNAME. Go's gzip.Writer does the same by default.
-	var buf bytes.Buffer
-	w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	// PHP uses gzopen(..., "wb9") which emits a specific zlib deflate stream
+	// (Z_SYNC_FLUSH from gzwrite, Z_FINISH from gzclose) and a fixed gzip
+	// header. phpGzipCompress reproduces those bytes exactly.
+	compressed, err := phpGzipCompress(text)
 	if err != nil {
-		return err
-	}
-	if _, err := w.Write(text); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
 		return err
 	}
 	// AtticPathWithConfig already appends ".gz" for the default compression.
 	base := strings.TrimSuffix(strings.TrimSuffix(path, ".gz"), ".bz2")
 	gzPath := base + ".gz"
-	if err := atomicWrite(gzPath, buf.Bytes(), 0o644); err != nil {
+	if err := atomicWrite(gzPath, compressed, 0o644); err != nil {
 		return err
 	}
 	t := time.Unix(rev, 0)
