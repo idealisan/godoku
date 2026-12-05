@@ -45,12 +45,14 @@ func (p *Parser) SetConfig(cfg Config) { p.cfg = cfg }
 // reference renderer for the configured environment. It is retained for the
 // golden tests; request-facing code should use the wiki.Renderer interface.
 func (p *Parser) RenderText(text string) (string, Info) {
-	return renderWithConfig(p.cfg, text, wiki.RenderContext{})
+	return renderWithConfig(p.cfg, text, wiki.RenderContext{}, true)
 }
 
 // renderWithConfig is the internal rendering pipeline shared by RenderText
-// and the wiki.Renderer implementation.
-func renderWithConfig(cfg Config, text string, rc wiki.RenderContext) (string, Info) {
+// and the wiki.Renderer implementation. useGlobalFootnoteCounter selects the
+// process-wide counter (golden fixtures) over the per-render counter used by
+// production requests.
+func renderWithConfig(cfg Config, text string, rc wiki.RenderContext, useGlobalFootnoteCounter bool) (string, Info) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	// Protect cross-line nowiki/%% blocks: the PHP lexer keeps their content
 	// verbatim (including newlines) regardless of block boundaries. Temporarily
@@ -69,6 +71,7 @@ func renderWithConfig(cfg Config, text string, rc wiki.RenderContext) (string, I
 	// The PHP parser pads the document with a leading and trailing newline.
 	src := "\n" + text + "\n"
 	r := newRenderer(cfg)
+	r.useGlobalFootnoteCounter = useGlobalFootnoteCounter
 	r.documentStart()
 
 	ip := &inlineParser{r: r}

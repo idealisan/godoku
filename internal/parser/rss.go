@@ -86,13 +86,37 @@ type feedItem struct {
 	Desc   string
 }
 
+// rssFailedLabels mirrors $lang['rssfailed'] from inc/lang/<lang>/lang.php.
+// Unknown languages fall back to English, matching DokuWiki's language loader.
+// These are the languages the parser already pins labels for (see tocLabels).
+var rssFailedLabels = map[string]string{
+	"en": "An error occurred while fetching this feed: ",
+	"de": "Es ist ein Fehler beim Laden des Feeds aufgetreten: ", "de-informal": "Es ist ein Fehler beim Laden des Feeds aufgetreten: ",
+	"fr": "Une erreur s'est produite en récupérant ce flux : ",
+	"zh": "获取该 RSS 信息时产生错误：", "zh-tw": "擷取 RSS 饋送檔時發生錯誤：", "ja": "フィードの取得中にエラーが発生しました：",
+	"es": "Se ha producido un error mientras se leían los datos de este feed: ",
+	"ru": "Произошла ошибка при получении новостной ленты: ", "it": "Si è verificato un errore cercando questo feed: ",
+	"nl": "Er is een fout opgetreden bij het ophalen van de feed: ", "pl": "Wystąpił błąd przy pobieraniu tych danych: ",
+	"pt": "Erro ao buscar informação deste feed:", "pt-br": "Ocorreu um erro durante a atualização dessa fonte: ",
+	"cs": "Nastala chyba při vytváření tohoto RSS: ", "da": "Der opstod en fejl ved hentning af dette feed: ",
+	"sv": "Ett fel uppstod när detta RSS-flöde skulle hämtas: ", "no": "En feil oppstod da denne kilden skulle hentes:",
+	"fi": "Virhe tapahtui noudettaessa tätä syötettä: ", "ko": "이 피드를 가져오는 동안 오류가 발생했습니다:",
+}
+
+func rssFailedLabel(lang string) string {
+	if label, ok := rssFailedLabels[lang]; ok && label != "" {
+		return label
+	}
+	return rssFailedLabels["en"]
+}
+
 // rss renders a feed exactly like inc/parser/xhtml.php::rss().
 func (r *xhtmlRenderer) rss(url string, p rssParams) {
 	r.doc.WriteString(`<ul class="rss">`)
 	items, err := r.fetchFeed(url)
 	if err != nil || len(items) == 0 {
-		// PHP's error branch: <em>rss failed</em> + externallink.
-		r.doc.WriteString(`<li><div class="li"><em>` + hsc("rss failed") + `</em>`)
+		// PHP's error branch: <em>$lang['rssfailed']</em> + externallink.
+		r.doc.WriteString(`<li><div class="li"><em>` + hsc(rssFailedLabel(r.cfg.Lang)) + `</em>`)
 		r.doc.WriteString(r.externalLink(url, nil))
 		r.doc.WriteString(`</div></li></ul>`)
 		return
@@ -175,44 +199,73 @@ func (e errType) Error() string { return string(e) }
 
 const errBadFeed = errType("rss: bad feed response")
 
-// parseFeed handles the three common feed formats via encoding/xml.
+// parseFeed handles the three common feed formats via encoding/xml:
+//   - RSS 2.0: <rss><channel><item>
+//   - RSS 1.0 / RDF: <rdf:RDF><item> (root-level items)
+//   - Atom 1.0: <feed><entry>
+//
+// encoding/xml matches by local name, and paths must include every parent
+// element: a bare `xml:"item"` only sees root-level (<rdf:RDF>) items, not
+// RSS 2.0's <channel><item>. A MIME-style type is not available here, so we
+// try each shape and return the first one that yields items.
 func parseFeed(data []byte) []feedItem {
-	var out []feedItem
-	// RSS 2.0 and generic <item> (also matches RDF's <item> children).
-	var doc struct {
-		Items []struct {
-			Title       string `xml:"title"`
-			Link        string `xml:"link"`
-			Description string `xml:"description"`
-			Creator     string `xml:"creator"`
-			Author      string `xml:"author"`
-			PubDate     string `xml:"pubDate"`
-			Date        string `xml:"date"`
-		} `xml:"item"`
+	type rssItem struct {
+		Title       string `xml:"title"`
+		Link        string `xml:"link"`
+		Description string `xml:"description"`
+		Creator     string `xml:"creator"`
+		Author      string `xml:"author"`
+		PubDate     string `xml:"pubDate"`
+		Date        string `xml:"date"`
 	}
-	if xml.Unmarshal(data, &doc) == nil {
-		for _, it := range doc.Items {
-			author := it.Creator
-			if author == "" {
-				author = it.Author
-			}
-			date := it.Date
-			if date == "" {
-				date = it.PubDate
-			}
-			out = append(out, feedItem{
-				Title:  strings.TrimSpace(it.Title),
-				Link:   strings.TrimSpace(it.Link),
-				Author: strings.TrimSpace(author),
-				Date:   parseFeedDate(date),
-				Desc:   it.Description,
-			})
+	normalize := func(it rssItem) feedItem {
+		author := it.Creator
+		if author == "" {
+			author = it.Author
+		}
+		date := it.Date
+		if date == "" {
+			date = it.PubDate
+		}
+		return feedItem{
+			Title:  strings.TrimSpace(it.Title),
+			Link:   strings.TrimSpace(it.Link),
+			Author: strings.TrimSpace(author),
+			Date:   parseFeedDate(date),
+			Desc:   it.Description,
 		}
 	}
-	if len(out) > 0 {
-		return out
+
+	// RSS 2.0: <rss><channel><item>. Also covers an unqualified <channel><item>
+	// document (some feeds omit the <rss> root).
+	var rss2 struct {
+		Items []rssItem `xml:"channel>item"`
 	}
-	// Atom 1.0.
+	if xml.Unmarshal(data, &rss2) == nil {
+		out := make([]feedItem, 0, len(rss2.Items))
+		for _, it := range rss2.Items {
+			out = append(out, normalize(it))
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+
+	// RSS 1.0 / RDF: items are siblings of <channel> under <rdf:RDF>.
+	var rdf struct {
+		Items []rssItem `xml:"item"`
+	}
+	if xml.Unmarshal(data, &rdf) == nil {
+		out := make([]feedItem, 0, len(rdf.Items))
+		for _, it := range rdf.Items {
+			out = append(out, normalize(it))
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+
+	// Atom 1.0: <feed><entry>.
 	var atom struct {
 		Entries []struct {
 			Title string `xml:"title"`
@@ -229,7 +282,8 @@ func parseFeed(data []byte) []feedItem {
 			Content   string `xml:"content"`
 		} `xml:"entry"`
 	}
-	if xml.Unmarshal(data, &atom) == nil {
+	if xml.Unmarshal(data, &atom) == nil && len(atom.Entries) > 0 {
+		out := make([]feedItem, 0, len(atom.Entries))
 		for _, e := range atom.Entries {
 			date := e.Updated
 			if date == "" {
@@ -251,8 +305,9 @@ func parseFeed(data []byte) []feedItem {
 				Desc:   desc,
 			})
 		}
+		return out
 	}
-	return out
+	return nil
 }
 
 var feedDateLayouts = []string{
