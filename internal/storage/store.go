@@ -674,6 +674,34 @@ func (s *Store) DeleteMedia(ctx context.Context, id string, edit wiki.PageEdit) 
 	return s.appendMediaChangelog(entry)
 }
 
+// ListMediaRevisions returns the changelog entries for a media file, newest
+// first, mirroring MediaChangeLog::getRevisions()/getRevisionInfo().
+func (s *Store) ListMediaRevisions(ctx context.Context, id string) ([]wiki.MediaRevision, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	cleaned := CleanIDWithConfig(id, s.cfg)
+	if cleaned == "" {
+		return nil, errEmptyID
+	}
+	base, err := s.mediaMetaPath(wiki.PageID(cleaned))
+	if err != nil {
+		return nil, err
+	}
+	entries, err := readChangesAt(base + ".changes")
+	if err != nil {
+		return nil, err
+	}
+	revs := make([]wiki.MediaRevision, 0, len(entries))
+	for _, e := range entries {
+		revs = append(revs, wiki.MediaRevision{
+			Rev: e.Date, Time: e.Date, User: e.User,
+			Sum: e.Summary, Size: e.SizeChange, Type: e.Type,
+		})
+	}
+	return revs, nil
+}
+
 // Lock creates data/locks/<md5(id)>.lock and returns an idempotent unlocker.
 func (s *Store) Lock(ctx context.Context, id wiki.PageID) (wiki.UnlockFunc, error) {
 	if err := checkCtx(ctx); err != nil {
@@ -910,6 +938,11 @@ func (s *Store) readChanges(id wiki.PageID) ([]ChangesEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readChangesAt(path)
+}
+
+// readChangesAt reads a changelog file and returns entries newest first.
+func readChangesAt(path string) ([]ChangesEntry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
