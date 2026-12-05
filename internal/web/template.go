@@ -19,6 +19,7 @@ type templateModel struct {
 	title       string
 	body        string
 	exists      bool
+	isHome      bool
 	hasSidebar  bool
 	showSidebar bool
 	sidebarBody string
@@ -103,8 +104,21 @@ func (h *Handler) render(model templateModel) []byte {
 	fmt.Fprintf(&b, "<link rel=\"apple-touch-icon\" href=\"%s\" />\n", apple)
 	b.WriteString("    </head>\n\n<body>\n")
 
-	// #dokuwiki__site / #dokuwiki__top — classes come from tpl_classes().
-	classes := "dokuwiki mode_" + act + " tpl_" + model.cfg.Template + " "
+	// #dokuwiki__site / #dokuwiki__top — classes come from tpl_classes()
+	// (six space-separated slots: loggedIn, notFound, home) followed by
+	// the two sidebar slots added by the default template.
+	loggedIn := ""
+	notFound := ""
+	home := ""
+	if !model.exists {
+		notFound = "notFound"
+	}
+	if model.isHome {
+		home = "home"
+	}
+	// tpl_classes() uses implode(' ', [...]) with no trailing space.
+	classes := "dokuwiki mode_" + act + " tpl_" + model.cfg.Template + " " +
+		loggedIn + " " + notFound + " " + home
 	if model.showSidebar {
 		classes += "showSidebar "
 	} else {
@@ -114,10 +128,6 @@ func (h *Handler) render(model templateModel) []byte {
 		classes += "hasSidebar "
 	} else {
 		classes += " "
-	}
-	classes += "  "
-	if !model.exists {
-		classes = "dokuwiki mode_" + act + " tpl_" + model.cfg.Template + "  notFound   "
 	}
 	fmt.Fprintf(&b, "    <div id=\"dokuwiki__site\"><div id=\"dokuwiki__top\" class=\"site %s\">\n\n", classes)
 
@@ -143,7 +153,13 @@ func (h *Handler) render(model templateModel) []byte {
 	fmt.Fprintf(&b, "                <li class=\"action recent\"><a href=\"%s\" title=\"Recent Changes [r]\" rel=\"nofollow\" accesskey=\"r\">Recent Changes</a></li>", wl(model.pageID, "recent"))
 	mediaNS := rawurlencodePath(ns)
 	fmt.Fprintf(&b, "<li class=\"action media\"><a href=\"%sdoku.php?id=%s&amp;do=media&amp;ns=%s\" title=\"Media Manager\" rel=\"nofollow\">Media Manager</a></li>", base, q(model.pageID), mediaNS)
-	fmt.Fprintf(&b, "<li class=\"action index\"><a href=\"%s\" title=\"Sitemap [x]\" rel=\"nofollow\" accesskey=\"x\">Sitemap</a></li>            </ul>\n", wl(model.pageID, "index"))
+	// PHP Menu\Item\Index: nofollow is omitted on the start page when no
+	// sitemap.xml is generated ($conf['sitemap'] = 0 by default).
+	indexRel := ` rel="nofollow"`
+	if model.isHome {
+		indexRel = ""
+	}
+	fmt.Fprintf(&b, "<li class=\"action index\"><a href=\"%s\" title=\"Sitemap [x]\"%s accesskey=\"x\">Sitemap</a></li>            </ul>\n", wl(model.pageID, "index"), indexRel)
 	b.WriteString("        </div>\n\n    </div>\n\n    <!-- BREADCRUMBS -->\n            <div class=\"breadcrumbs\">\n                                        <div class=\"trace\">")
 	b.WriteString("<span class=\"bchead\">Trace:</span>")
 	for i, crumb := range model.crumbs {

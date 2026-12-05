@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -335,6 +337,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act str
 		title:       title,
 		body:        body,
 		exists:      found,
+		isHome:      id == h.cfg.StartPage,
 		modified:    modTime,
 		editor:      editor,
 		filePath:    filePath,
@@ -546,18 +549,88 @@ func (h *Handler) handlerError(w http.ResponseWriter, r *http.Request, err error
 	}
 }
 
+// phpTseed mirrors inc/template.php: md5($updateVersion . concat(filemtime of
+// the main config cascade files) . filemtime(conf/tpl/<template>/style.ini)).
+// Missing files contribute an empty string, exactly like PHP's @filemtime.
+func (h *Handler) phpTseed() string {
+	var b strings.Builder
+	b.WriteString("58") // $updateVersion from doku.php
+	confDir := h.phpConfDir()
+	for _, name := range []string{"dokuwiki.php", "local.php", "local.protected.php"} {
+		b.WriteString(fileMtimeString(filepath.Join(confDir, name)))
+	}
+	b.WriteString(fileMtimeString(filepath.Join(confDir, "tpl", h.cfg.Template, "style.ini")))
+	return md5Seed(b.String())
+}
+
+// phpJquerySeed mirrors inc/confutils.php getCdnUrls():
+// md5(implode('-', $versions)) where versions come from
+// lib/scripts/jquery/versions.
+func (h *Handler) phpJquerySeed() string {
+	root := h.phpInstallDir()
+	if root == "" {
+		return md5Seed("3.7.1-1.13.3") // fallback for embedded assets
+	}
+	data, err := os.ReadFile(filepath.Join(root, "lib", "scripts", "jquery", "versions"))
+	if err != nil {
+		return md5Seed("3.7.1-1.13.3")
+	}
+	versions := make([]string, 0, 2)
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "=", 2)
+		if len(parts) == 2 {
+			versions = append(versions, strings.TrimSpace(parts[1]))
+		}
+	}
+	return md5Seed(strings.Join(versions, "-"))
+}
+
+// phpInstallDir returns the DokuWiki installation root (containing lib/ and
+// conf/). It prefers AssetsDir, which the server points at the install root.
+func (h *Handler) phpInstallDir() string {
+	if h.cfg.AssetsDir != "" {
+		return h.cfg.AssetsDir
+	}
+	return ""
+}
+
+func (h *Handler) phpConfDir() string {
+	if h.cfg.ConfDir != "" {
+		return h.cfg.ConfDir
+	}
+	if root := h.phpInstallDir(); root != "" {
+		return filepath.Join(root, "conf")
+	}
+	return ""
+}
+
+func fileMtimeString(path string) string {
+	if path == "" {
+		return ""
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return strconv.FormatInt(info.ModTime().Unix(), 10)
+}
+
 func (h *Handler) cssSeed() string {
 	if h.cfg.TCSSeed != "" {
 		return h.cfg.TCSSeed
 	}
-	return md5Seed(h.cfg.Title + "|" + h.cfg.Template + "|tpl")
+	return h.phpTseed()
 }
 
 func (h *Handler) jquerySeed() string {
 	if h.cfg.TJQuerySeed != "" {
 		return h.cfg.TJQuerySeed
 	}
-	return md5Seed(h.cfg.Title + "|jquery")
+	return h.phpJquerySeed()
 }
 
 func md5Seed(s string) string {
