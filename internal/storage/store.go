@@ -261,6 +261,15 @@ func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit 
 		if err := os.Chtimes(path, time.Unix(timestamp, 0), time.Unix(timestamp, 0)); err != nil {
 			return &PathError{Op: "chtimes", Path: path, Err: err}
 		}
+		// PHP's PageFile::saveWikiText() calls saveOldRevision() immediately
+		// after io_writeWikiPage(), so even the first revision has a copy in
+		// the attic. The archived revision is the page file's mtime, which is
+		// the same timestamp used by the changelog entry.
+		if !exists {
+			if err := s.writeAttic(cleaned, timestamp, []byte(text)); err != nil {
+				return err
+			}
+		}
 	}
 
 	// --- append local and global changelog lines -------------------------
@@ -1061,8 +1070,8 @@ func (s *Store) updatePageMeta(ctx context.Context, id wiki.PageID, entry Change
 		}
 		cur = setDateField(cur, "created", created, false)
 		pers = setDateField(pers, "created", created, false)
+		cur = setDateField(cur, "modified", timestamp, true)
 		if changeType == "R" || existed {
-			cur = setDateField(cur, "modified", timestamp, true)
 			pers = setDateField(pers, "modified", timestamp, true)
 		}
 		if entry.User != "" {
@@ -1111,39 +1120,45 @@ func (s *Store) updatePageMeta(ctx context.Context, id wiki.PageID, entry Change
 		} else {
 			newPers = phpArraySet(newPers, phpString("creator"), phpString(""))
 		}
+		// updateMetadata() writes last_change last, after user/creator.
 		newPers = phpArraySet(newPers, phpString("last_change"), lastChangeValue(entry))
 		pers = newPers
 
-		// Render the file-backed metadata fields PHP adds on the next view:
-		// title, TOC, abstract, relation and internal.
 		text, _ := s.ReadPage(ctx, id, 0)
 		rm := renderMeta(string(id), text, func(target string) bool {
 			exists, err := s.pageExists(wiki.PageID(target), 0)
 			return err == nil && exists
 		})
 
+		// PHP's metadata renderer starts from the persistent array, then
+		// document_end() appends internal/description/relation in that order.
+		// The renderer has no title for this page (no heading), so there is no
+		// title key. Match that exact insertion order.
 		newCur := PHPValue{Type: 'a'}
 		newCur = phpArraySet(newCur, phpString("date"), cur.Get("date"))
-		if u := cur.Get("user"); u.Type == 's' {
+		if u := pers.Get("user"); u.Type == 's' {
 			newCur = phpArraySet(newCur, phpString("user"), u)
 		} else {
 			newCur = phpArraySet(newCur, phpString("user"), phpString(""))
 		}
-		if c := cur.Get("creator"); c.Type == 's' {
+		if c := pers.Get("creator"); c.Type == 's' {
 			newCur = phpArraySet(newCur, phpString("creator"), c)
 		} else {
 			newCur = phpArraySet(newCur, phpString("creator"), phpString(""))
 		}
+		newCur = phpArraySet(newCur, phpString("last_change"), lastChangeValue(entry))
 		if rm.Title != "" {
 			newCur = phpArraySet(newCur, phpString("title"), phpString(rm.Title))
 		}
+		// PHP's renderer assigns internal/description/relation in that order.
+		newCur = phpArraySet(newCur, phpString("internal"), rm.Internal)
 		desc := PHPValue{Type: 'a'}
-		desc = phpArraySet(desc, phpString("tableofcontents"), rm.TOC)
+		if len(rm.TOC.Keys) > 0 {
+			desc = phpArraySet(desc, phpString("tableofcontents"), rm.TOC)
+		}
 		desc = phpArraySet(desc, phpString("abstract"), phpString(rm.Abstract))
 		newCur = phpArraySet(newCur, phpString("description"), desc)
 		newCur = phpArraySet(newCur, phpString("relation"), rm.Relation)
-		newCur = phpArraySet(newCur, phpString("internal"), rm.Internal)
-		newCur = phpArraySet(newCur, phpString("last_change"), lastChangeValue(entry))
 		cur = newCur
 	}
 
@@ -1246,7 +1261,7 @@ var mimeTypes = map[string]string{
 	"tgz": "application/octet-stream", "tar": "application/x-gtar",
 	"gz": "application/octet-stream", "bz2": "application/octet-stream",
 	"zip": "application/zip", "rar": "application/rar",
-	"7z": "application/x-7z-compressed",
+	"7z":  "application/x-7z-compressed",
 	"pdf": "application/pdf", "ps": "application/postscript",
 	"rpm": "application/octet-stream", "deb": "application/octet-stream",
 	"doc": "application/msword", "xls": "application/msexcel",
@@ -1254,7 +1269,7 @@ var mimeTypes = map[string]string{
 	"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	"sxw": "application/soffice", "sxc": "application/soffice",
+	"sxw":  "application/soffice", "sxc": "application/soffice",
 	"sxi": "application/soffice", "sxd": "application/soffice",
 	"odc": "application/vnd.oasis.opendocument.chart",
 	"odf": "application/vnd.oasis.opendocument.formula",
