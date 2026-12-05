@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/idealisan/godoku/internal/phpcompat"
 )
 
 // phpSectionEdit mirrors the JSON payload in DokuWiki's <!-- EDIT{...} -->
@@ -34,6 +36,12 @@ var (
 //     html_secedit() would turn into buttons only in the UI template.
 func apiPageHTML(body string) string {
 	body = reTOCDiv.ReplaceAllString(body, "")
+	// The UI adapter prepends the "wikipage start" indentation before the TOC;
+	// p_wiki_xhtml() has no such wrapper, so drop leading blank/indent lines.
+	// The UI adapter prepends "\n                    " before the TOC for the
+	// wikipage-start marker; p_wiki_xhtml() has no TOC and starts with a single
+	// newline before the first heading. Normalize that specific prefix.
+	body = strings.TrimPrefix(body, "\n                    ")
 	body = reSecEdit.ReplaceAllStringFunc(body, func(match string) string {
 		edit := phpSectionEdit{Target: "section"}
 		for _, m := range reHiddenIn.FindAllStringSubmatch(match, -1) {
@@ -42,6 +50,17 @@ func apiPageHTML(body string) string {
 				edit.Target = strings.ToLower(html.UnescapeString(m[2]))
 			case "name":
 				edit.Name = html.UnescapeString(m[2])
+			case "summary":
+				// The UI button stores the section name as "[Name] " in a
+				// hidden "summary" field; recover the original section name.
+				v := html.UnescapeString(m[2])
+				v = strings.TrimPrefix(v, "[")
+				if i := strings.Index(v, "]"); i >= 0 {
+					v = v[:i]
+				}
+				if edit.Name == "" {
+					edit.Name = strings.TrimSpace(v)
+				}
 			case "hid":
 				edit.Hid = strings.ToLower(html.UnescapeString(m[2]))
 			case "codeblockOffset":
@@ -67,7 +86,10 @@ func apiPageHTML(body string) string {
 		if err != nil {
 			return ""
 		}
-		return "<!-- EDIT" + string(payload) + " -->"
+		// PHP's renderer writes the EDIT comment with hsc() applied to the
+		// JSON payload (quotes become &quot;), and the XML-RPC/JSON-RPC layer
+		// escapes the whole string again. Mirror that double escaping.
+		return "<!-- EDIT" + phpcompat.Hsc(string(payload)) + " -->"
 	})
 	// D-3: PHP's static footnote counter starts at 1 for the getPageHTML
 	// call; the shared renderer may have advanced it on earlier renders.
