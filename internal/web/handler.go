@@ -502,7 +502,9 @@ func (h *Handler) readPage(ctx context.Context, id string, rev int64) (string, t
 }
 
 // pageInfo returns the editor and file path shown in docInfo. PHP reads the
-// author from the changelog; a missing author is shown as "(external edit)".
+// author from the changelog; a missing author is shown as "(external edit)"
+// (e.g. the first render of a feed page writes its changelog line only after
+// basicinfo() has already run, leaving INFO['editor'] empty).
 func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.Time) (editor, filePath, lockedBy string) {
 	filePath = strings.ReplaceAll(id, ":", "/") + ".txt"
 	if !found {
@@ -523,6 +525,10 @@ func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.
 			}
 		}
 	}
+	// PHP's INFO['editor'] is $revinfo['user'] ?: $revinfo['ip'], where an
+	// external edit has no user. tpl_pageinfo() prints "(external edit)" when
+	// editor is empty (e.g. the first render of a feed page writes its
+	// changelog line only after basicinfo() has already run).
 	if editor == "" {
 		if withIP, ok := h.cfg.Store.(interface{ ChangelogIP(string) string }); ok {
 			editor = withIP.ChangelogIP(id)
@@ -787,14 +793,34 @@ func (h *Handler) writePage(w http.ResponseWriter, model templateModel, body, ac
 	_, _ = w.Write(h.render(model))
 }
 
-func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act, body string) {
+// bodyOption tweaks the template model built by renderWithBody.
+type bodyOption func(*templateModel)
+
+// withTitleID overrides the id used in <title> (media detail pages use the
+// media id rather than the referring page id).
+func withTitleID(id string) bodyOption {
+	return func(m *templateModel) { m.titleID = id }
+}
+
+func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act, body string, opts ...bodyOption) {
 	principal := h.requestPrincipal(r)
+	// PHP action pages still render tpl_pageinfo() for the current page, so
+	// fill the same docInfo fields the show path uses. The editor is derived
+	// from metadata/changelog; for an external edit with no changelog title
+	// PHP shows an empty INFO['editor'], which renders "(external edit)".
+	_, modTime, found, _ := h.readPage(r.Context(), id, 0)
+	editor, filePath, lockedBy := h.pageInfo(r.Context(), id, found, modTime)
 	model := templateModel{
 		cfg: h.cfg, baseURL: h.baseURL, siteURL: h.siteURL, act: act,
 		pageID: id, title: id, body: body,
+		exists: found, modified: modTime, editor: editor, filePath: filePath, lockedBy: lockedBy,
 		rev: r.URL.Query().Get("rev"), loggedIn: principal.User != "", principal: principal,
 		sectok: h.securityToken(r),
+		searchQuery: r.URL.Query().Get("q"),
 		now:    h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
+	}
+	for _, opt := range opts {
+		opt(&model)
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Vary", "Cookie")

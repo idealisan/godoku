@@ -170,7 +170,7 @@ func (h *Handler) serveDetail(w http.ResponseWriter, r *http.Request) {
 		src := h.basePath() + "lib/exe/fetch.php?media=" + url.QueryEscape(id)
 		fmt.Fprintf(&body, `<div class="imgdetail"><a href="%s"><img src="%s" class="media" alt="%s" /></a><div class="filename">%s</div></div>`, src, src, hsc(id), hsc(id))
 	}
-	h.renderWithBody(w, r, pageID, "detail", body.String())
+	h.renderWithBody(w, r, pageID, "detail", body.String(), withTitleID(id))
 }
 
 func stripControl(s string) string {

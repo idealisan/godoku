@@ -38,6 +38,18 @@ type templateModel struct {
 	sectok      string // security token for user-tools logout form
 	rev         string // request revision ($REV); canonical is omitted when set
 	messages    []templateMsg
+	// titleID overrides the page id used for the <title>. The media detail
+	// template (lib/tpl/dokuwiki/detail.php) uses the media id there, while
+	// the rest of the page keeps the referring page id.
+	titleID string
+	// searchQuery is the raw search query ($QUERY). It fills the qsearch
+	// input, the feed.php?mode=search alternate link and is used by
+	// tpl_pagetitle() for the search action.
+	searchQuery string
+	// exportShell selects the export_xhtml document wrapper: PHP's Export
+	// action emits a bare <!DOCTYPE html> shell around the rendered page
+	// (no sidebar, breadcrumbs, user tools or taskrunner web-bug).
+	exportShell bool
 }
 
 type templateMsg struct {
@@ -59,21 +71,58 @@ func (h *Handler) render(model templateModel) []byte {
 	isDetail := act == "detail"
 
 	b.WriteString("<!DOCTYPE html>\n")
+	if model.exportShell {
+		// inc/Action/Export.php: export_xhtml wraps the rendered page in a
+		// minimal document. The head is tpl_metaheaders() output; the body
+		// is a single <div class="dokuwiki export"> around the wikipage and
+		// its TOC (the caller supplies both in model.body).
+		fmt.Fprintf(&b, "<html lang=\"%s\" dir=\"%s\">\n<head>\n", q(model.cfg.Lang), q(model.cfg.Direction))
+		fmt.Fprintf(&b, "  <meta charset=\"utf-8\" />\n")
+		fmt.Fprintf(&b, "  <title>%s</title>\n", q(model.pageID))
+		b.WriteString(h.exportMetaHeaders(model, act))
+		b.WriteString("</head>\n<body>\n<div class=\"dokuwiki export\">\n")
+		// PHP's tpl_toc(true) starts directly with "<!-- TOC START -->";
+		// the parser renderer adds template indentation whitespace.
+		b.WriteString(strings.TrimLeft(model.body, " \t\n"))
+		b.WriteString("</div>\n</body>\n</html>\n")
+		return []byte(b.String())
+	}
 	fmt.Fprintf(&b, "<html lang=\"%s\" dir=\"%s\" class=\"no-js\">\n<head>\n", q(model.cfg.Lang), q(model.cfg.Direction))
 	fmt.Fprintf(&b, "    <meta charset=\"utf-8\" />\n")
+	// tpl_pagetitle() prepends a pencil to edit titles and uses action labels
+	// for recent/index/backlink/search. See inc/template.php.
+	title := model.title
+	switch act {
+	case "edit", "preview":
+		title = "✎ " + model.pageID
+	case "recent":
+		title = model.pageID + " - Recent Changes"
+	case "backlink":
+		title = model.pageID + " - Backlinks"
+	case "index", "sitemap":
+		title = "Sitemap"
+	case "search":
+		title = "Search"
+	}
 	if isDetail {
 		// lib/tpl/dokuwiki/detail.php uses a multi-line <title> with the
-		// media headline and indented [WikiTitle] on its own line.
-		fmt.Fprintf(&b, "    <title>\n        %s        [%s]\n    </title>\n", q(model.title), stripTags(model.cfg.Title))
+		// media headline and indented [WikiTitle] on its own line. The
+		// headline is the media id, not the referring page id.
+		detailTitle := title
+		if model.titleID != "" {
+			detailTitle = model.titleID
+		}
+		fmt.Fprintf(&b, "    <title>\n        %s        [%s]\n    </title>\n", q(detailTitle), stripTags(model.cfg.Title))
 	} else {
-		fmt.Fprintf(&b, "    <title>%s [%s]</title>\n", q(model.title), stripTags(model.cfg.Title))
+		fmt.Fprintf(&b, "    <title>%s [%s]</title>\n", q(title), stripTags(model.cfg.Title))
 	}
 
 	// tpl_metaheaders() — order is significant, see inc/template.php.
 	fmt.Fprintf(&b, "    <meta name=\"generator\" content=\"DokuWiki\"/>\n")
 	fmt.Fprintf(&b, "<meta name=\"theme-color\" content=\"%s\"/>\n", q(model.cfg.ThemeColor))
-	// PHP: robots are index,follow only when the page is old enough and
-	// visible; newly edited pages are noindex,nofollow.
+	// PHP: robots are index,follow only for an old enough, visible "show"
+	// page (or the media detail view). A missing "show" page uses
+	// noindex,follow; every other action is noindex,nofollow.
 	robots := "noindex,nofollow"
 	if isDetail {
 		// tpl_metaheaders(): DOKU_MEDIADETAIL forces index,follow.
@@ -82,12 +131,14 @@ func (h *Handler) render(model templateModel) []byte {
 		if time.Since(model.modified) >= model.cfg.IndexDelay {
 			robots = "index,follow"
 		}
-	} else if !model.exists {
+	} else if act == "show" && !model.exists {
 		robots = "noindex,follow"
 	}
 	fmt.Fprintf(&b, "<meta name=\"robots\" content=\"%s\"/>\n", robots)
-	if !isDetail {
-		// keywords are only emitted for $ACT in {show, export_xhtml}.
+	// keywords are emitted for show/export_xhtml, including a missing show
+	// page (PHP str_replace(':', ',', $ID) needs no existing metadata).
+	// detail and every other action omit them entirely.
+	if (act == "show" || act == "export_xhtml") && !isDetail {
 		keywords := strings.ReplaceAll(model.pageID, ":", ",")
 		fmt.Fprintf(&b, "<meta name=\"keywords\" content=\"%s\"/>\n", q(keywords))
 	}
@@ -96,7 +147,16 @@ func (h *Handler) render(model templateModel) []byte {
 	fmt.Fprintf(&b, "<link rel=\"contents\" href=\"%s\" title=\"Sitemap\"/>\n", wl(model.pageID, "index"))
 	fmt.Fprintf(&b, "<link rel=\"manifest\" href=\"%slib/exe/manifest.php\" crossorigin=\"use-credentials\"/>\n", base)
 	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"Recent Changes\" href=\"%sfeed.php\"/>\n", base)
-	fmt.Fprintf(&b, "<link rel=\"edit\" title=\"Edit this page\" href=\"%s\"/>\n", wl(model.pageID, "edit"))
+	// PHP only emits the "edit this page" alternate on show/search actions
+	// when the page is writable. With no ACL configured every page is
+	// writable; the missing-page permalink is also still editable.
+	if (act == "show" || act == "search") && (model.exists || model.cfg.Auth == nil) {
+		fmt.Fprintf(&b, "<link rel=\"edit\" title=\"Edit this page\" href=\"%s\"/>\n", wl(model.pageID, "edit"))
+	}
+	// tpl_metaheaders(): search results expose an RSS feed for the query.
+	if act == "search" {
+		fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"Search Result\" href=\"%sfeed.php?mode=search&amp;q=%s\"/>\n", base, q(model.searchQuery))
+	}
 	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/html\" title=\"Plain HTML\" href=\"%sdoku.php?do=export_xhtml&amp;id=%s\"/>\n", base, q(model.pageID))
 	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/plain\" title=\"Wiki Markup\" href=\"%sdoku.php?do=export_raw&amp;id=%s\"/>\n", base, q(model.pageID))
 	// PHP emits canonical in the same block as the robots rules:
@@ -113,6 +173,11 @@ func (h *Handler) render(model templateModel) []byte {
 	// Inline script: NS, JSINFO and the no-js -> js replacement.
 	ns := getNS(model.pageID)
 	fmt.Fprintf(&b, "<script >var NS='%s';", ns)
+	// PHP tpl_metaheaders() emits var SIG with the toolbar signature when a
+	// user is logged in via REMOTE_USER (inc/toolbar.php:toolbar_signature).
+	if model.loggedIn && model.principal.User != "" {
+		fmt.Fprintf(&b, "var SIG=%s;", toolbarSignature(model.principal))
+	}
 	js := h.jsInfo(model, act)
 	fmt.Fprintf(&b, "var JSINFO = %s;", js)
 	b.WriteString("(function(H){H.className=H.className.replace(/\\bno-js\\b/,'js')})(document.documentElement);</script>\n")
@@ -169,19 +234,26 @@ func (h *Handler) render(model templateModel) []byte {
 	b.WriteString("\n    <div class=\"tools group\">\n        <!-- USER TOOLS -->\n")
 	if model.cfg.UseACL || model.loggedIn {
 		// PHP's UserMenu (Profile/Admin/Register/Login) with the inline SVG
-		// icons from lib/images/menu and a sectok-protected logout form.
+		// icons from lib/images/menu and a sectok-protected logout link.
 		b.WriteString("            <div id=\"dokuwiki__usertools\">\n                <h3 class=\"a11y\">User Tools</h3>\n                <ul>\n")
 		if model.loggedIn && model.principal.User != "" {
-			fmt.Fprintf(&b, "                    <li class=\"user\"><bdi>Logged in as <bdi>%s</bdi></bdi></li>\n", q(model.principal.User))
-			fmt.Fprintf(&b, "                    <li class=\"action profile\"><a href=\"%s\" title=\"User Profile [p]\" rel=\"nofollow\" accesskey=\"p\"><span>Profile</span>%s</a></li>\n", wl(model.pageID, "profile"), svgUserProfile)
-			if model.cfg.UseACL {
+			name := model.principal.Name
+			user := model.principal.User
+			if name == "" {
+				fmt.Fprintf(&b, "                    <li class=\"user\">Logged in as: <bdi>%s</bdi></li>\n", q(user))
+			} else {
+				fmt.Fprintf(&b, "                    <li class=\"user\">Logged in as: <bdi>%s</bdi> (<bdi>%s</bdi>)</li>\n", q(name), q(user))
+			}
+			fmt.Fprintf(&b, "                    <li class=\"action profile\"><a href=\"%s\" title=\"Update Profile\" rel=\"nofollow\" accesskey=\"p\"><span>Update Profile</span>%s</a></li>\n", wl(model.pageID, "profile"), svgUserProfile)
+			if model.principal.Admin {
 				fmt.Fprintf(&b, "                    <li class=\"action admin\"><a href=\"%s\" title=\"Admin\" rel=\"nofollow\"><span>Admin</span>%s</a></li>\n", wl(model.pageID, "admin"), svgUserAdmin)
 			}
-			fmt.Fprintf(&b, "                    <li class=\"action logout\"><form action=\"%s\" method=\"post\" class=\"button doku_form\"><div class=\"no\"><input type=\"hidden\" name=\"sectok\" value=\"%s\" /><button type=\"submit\" title=\"Log Out\"><span>Log Out</span>%s</button></div></form></li>\n",
+			// tpl_usertools(): a plain <a href=...&do=logout&sectok=...>.
+			fmt.Fprintf(&b, "                    <li class=\"action logout\"><a href=\"%s&amp;sectok=%s\" title=\"Log Out\" rel=\"nofollow\"><span>Log Out</span>%s</a></li>\n",
 				wl(model.pageID, "logout"), q(model.sectok), svgUserLogout)
 		} else {
 			fmt.Fprintf(&b, "                    <li class=\"action register\"><a href=\"%s\" title=\"Register\" rel=\"nofollow\"><span>Register</span>%s</a></li>\n", wl(model.pageID, "register"), svgUserRegister)
-			fmt.Fprintf(&b, "                    <li class=\"action login\"><a href=\"%s\" title=\"Log In\" rel=\"nofollow\"><span>Log In</span>%s</a></li>\n", wl(model.pageID, "login"), svgUserLogin)
+			fmt.Fprintf(&b, "                    <li class=\"action login\"><a href=\"%s&amp;sectok=%s\" title=\"Log In\" rel=\"nofollow\"><span>Log In</span>%s</a></li>\n", wl(model.pageID, "login"), q(model.sectok), svgUserLogin)
 		}
 		b.WriteString("                </ul>\n            </div>\n")
 	} else {
@@ -189,27 +261,39 @@ func (h *Handler) render(model templateModel) []byte {
 	}
 	b.WriteString("        <!-- SITE TOOLS -->\n        <div id=\"dokuwiki__sitetools\">\n            <h3 class=\"a11y\">Site Tools</h3>\n")
 	// tpl_searchform()
-	fmt.Fprintf(&b, "            <form action=\"%s\" method=\"get\" role=\"search\" class=\"search doku_form\" id=\"dw__search\" accept-charset=\"utf-8\"><input type=\"hidden\" name=\"do\" value=\"search\" /><input type=\"hidden\" name=\"id\" value=\"%s\" /><div class=\"no\"><input name=\"q\" type=\"text\" class=\"edit\" title=\"[F]\" accesskey=\"f\" placeholder=\"Search\" autocomplete=\"on\" id=\"qsearch__in\" value=\"\" /><button value=\"1\" type=\"submit\" title=\"Search\">Search</button><div id=\"qsearch__out\" class=\"ajax_qsearch JSpopup\"></div></div></form>", wl(model.cfg.StartPage, ""), q(model.pageID))
+	fmt.Fprintf(&b, "            <form action=\"%s\" method=\"get\" role=\"search\" class=\"search doku_form\" id=\"dw__search\" accept-charset=\"utf-8\"><input type=\"hidden\" name=\"do\" value=\"search\" /><input type=\"hidden\" name=\"id\" value=\"%s\" /><div class=\"no\"><input name=\"q\" type=\"text\" class=\"edit\" title=\"[F]\" accesskey=\"f\" placeholder=\"Search\" autocomplete=\"on\" id=\"qsearch__in\" value=\"%s\" /><button value=\"1\" type=\"submit\" title=\"Search\">Search</button><div id=\"qsearch__out\" class=\"ajax_qsearch JSpopup\"></div></div></form>", wl(model.cfg.StartPage, ""), q(model.pageID), q(model.searchQuery))
 	b.WriteString("            <div class=\"mobileTools\">\n")
-	createLabel := "Edit this page"
+	editLabel := "Edit this page"
 	if !model.exists {
-		createLabel = "Create this page"
+		editLabel = "Create this page"
 	}
 	fmt.Fprintf(&b, "                <form action=\"%sdoku.php\" method=\"get\" accept-charset=\"utf-8\"><div class=\"no\"><input type=\"hidden\" name=\"id\" value=\"%s\" />", base, q(model.pageID))
 	if model.sectok != "" {
 		fmt.Fprintf(&b, "<input type=\"hidden\" name=\"sectok\" value=\"%s\" />", q(model.sectok))
 	}
-	fmt.Fprintf(&b, "<select name=\"do\" class=\"edit quickselect\" title=\"Tools\"><option value=\"\">Tools</option><optgroup label=\"Page Tools\"><option value=\"edit\">%s</option><option value=\"revisions\">Old revisions</option><option value=\"backlink\">Backlinks</option></optgroup>", createLabel)
+	// MobileMenu groups items in Page, Site, User order (inc/Menu/MobileMenu.php).
+	fmt.Fprintf(&b, "<select name=\"do\" class=\"edit quickselect\" title=\"Tools\"><option value=\"\">Tools</option><optgroup label=\"Page Tools\">")
+	if model.act != "show" && model.act != "" {
+		b.WriteString(`<option value="">Show page</option>`)
+	} else {
+		fmt.Fprintf(&b, `<option value="edit">%s</option>`, editLabel)
+	}
+	fmt.Fprintf(&b, "<option value=\"revisions\">Old revisions</option><option value=\"backlink\">Backlinks</option></optgroup>")
+	fmt.Fprintf(&b, `<optgroup label="Site Tools"><option value="recent">Recent Changes</option><option value="media">Media Manager</option><option value="index">Sitemap</option></optgroup>`)
 	if model.cfg.UseACL || model.loggedIn {
 		b.WriteString(`<optgroup label="User Tools">`)
 		if model.loggedIn {
-			b.WriteString(`<option value="profile">Profile</option><option value="admin">Admin</option><option value="logout">Log Out</option>`)
+			b.WriteString(`<option value="profile">Update Profile</option>`)
+			if model.principal.Admin {
+				b.WriteString(`<option value="admin">Admin</option>`)
+			}
+			b.WriteString(`<option value="logout">Log Out</option>`)
 		} else {
 			b.WriteString(`<option value="register">Register</option><option value="login">Log In</option>`)
 		}
 		b.WriteString(`</optgroup>`)
 	}
-	b.WriteString(`<optgroup label="Site Tools"><option value="recent">Recent Changes</option><option value="media">Media Manager</option><option value="index">Sitemap</option></optgroup></select><button type="submit">&gt;</button></div></form>`)
+	b.WriteString(`</select><button type="submit">&gt;</button></div></form>`)
 	b.WriteString("            </div>\n            <ul>\n")
 	fmt.Fprintf(&b, "                <li class=\"action recent\"><a href=\"%s\" title=\"Recent Changes [r]\" rel=\"nofollow\" accesskey=\"r\">Recent Changes</a></li>", wl(model.pageID, "recent"))
 	mediaNS := rawurlencodePath(ns)
@@ -298,6 +382,54 @@ func (h *Handler) render(model templateModel) []byte {
 	fmt.Fprintf(&b, "    <div class=\"no\"><img src=\"%slib/exe/taskrunner.php?id=%s&amp;%d\" width=\"2\" height=\"1\" alt=\"\" /></div>\n", base, rawurlencodePath(model.pageID), model.now.Unix())
 	b.WriteString("    <div id=\"screen__mode\" class=\"no\"></div></body>\n</html>\n")
 	return []byte(b.String())
+}
+
+// exportMetaHeaders renders the head fragment tpl_metaheaders() emits for
+// export_xhtml. It mirrors the main template's ordering (generator,
+// theme-color, robots, keywords, feed/alternate links, canonical, styles,
+// scripts) but omits favicons and the no-js replacement wrapper.
+func (h *Handler) exportMetaHeaders(model templateModel, act string) string {
+	var b strings.Builder
+	q := hsc
+	base := h.basePath()
+	fmt.Fprintf(&b, "<meta name=\"generator\" content=\"DokuWiki\"/>\n")
+	fmt.Fprintf(&b, "<meta name=\"theme-color\" content=\"%s\"/>\n", q(model.cfg.ThemeColor))
+	robots := "noindex,nofollow"
+	if model.exists {
+		if time.Since(model.modified) >= model.cfg.IndexDelay {
+			robots = "index,follow"
+		} else {
+			robots = "noindex,nofollow"
+		}
+	}
+	fmt.Fprintf(&b, "<meta name=\"robots\" content=\"%s\"/>\n", robots)
+	if model.exists {
+		fmt.Fprintf(&b, "<meta name=\"keywords\" content=\"%s\"/>\n", q(strings.ReplaceAll(model.pageID, ":", ",")))
+	}
+	fmt.Fprintf(&b, "<link rel=\"search\" type=\"application/opensearchdescription+xml\" href=\"%slib/exe/opensearch.php\" title=\"%s\"/>\n", base, q(model.cfg.Title))
+	fmt.Fprintf(&b, "<link rel=\"start\" href=\"%s\"/>\n", base)
+	fmt.Fprintf(&b, "<link rel=\"contents\" href=\"%s\" title=\"Sitemap\"/>\n", h.wl(model.pageID, "index", "&amp;"))
+	fmt.Fprintf(&b, "<link rel=\"manifest\" href=\"%slib/exe/manifest.php\" crossorigin=\"use-credentials\"/>\n", base)
+	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"Recent Changes\" href=\"%sfeed.php\"/>\n", base)
+	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/html\" title=\"Plain HTML\" href=\"%sdoku.php?do=export_xhtml&amp;id=%s\"/>\n", base, q(model.pageID))
+	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/plain\" title=\"Wiki Markup\" href=\"%sdoku.php?do=export_raw&amp;id=%s\"/>\n", base, q(model.pageID))
+	if model.rev == "" && model.exists {
+		canonical := h.baseURL + "doku.php?id=" + wlEncode(model.pageID)
+		if model.pageID == model.cfg.StartPage {
+			canonical = model.siteURL
+		}
+		fmt.Fprintf(&b, "<link rel=\"canonical\" href=\"%s\"/>\n", q(canonical))
+	}
+	fmt.Fprintf(&b, "<link rel=\"stylesheet\" href=\"%slib/exe/css.php?t=%s&amp;tseed=%s\"/>\n", base, q(model.cfg.Template), q(model.cssSeed))
+	fmt.Fprintf(&b, "<script >var NS='%s';", getNS(model.pageID))
+	if model.loggedIn && model.principal.User != "" {
+		fmt.Fprintf(&b, "var SIG=%s;", toolbarSignature(model.principal))
+	}
+	fmt.Fprintf(&b, "var JSINFO = %s;", h.jsInfo(model, act))
+	b.WriteString("(function(H){H.className=H.className.replace(/\\bno-js\\b/,'js')})(document.documentElement);</script>\n")
+	fmt.Fprintf(&b, "<script src=\"%slib/exe/jquery.php?tseed=%s\" defer=\"defer\"></script>\n", base, q(model.jqSeed))
+	fmt.Fprintf(&b, "<script src=\"%slib/exe/js.php?t=%s&amp;tseed=%s\" defer=\"defer\"></script>\n", base, q(model.cfg.Template), q(model.cssSeed))
+	return b.String()
 }
 
 type licenseInfo struct{ URL, Name string }
@@ -411,6 +543,14 @@ func sortStringsGeneric(s []string) {
 			s[j], s[j-1] = s[j-1], s[j]
 		}
 	}
+}
+
+// toolbarSignature mirrors inc/toolbar.php:toolbar_signature() for the
+// default conf/dokuwiki.php signature. PHP returns json_encode(string), so
+// the value already includes its surrounding double quotes.
+func toolbarSignature(p wiki.Principal) string {
+	sig := " --- [[" + p.Mail + "|" + p.Name + "]] " + dateFormat(time.Now())
+	return jsonQuote(sig)
 }
 
 func stripTags(s string) string {
