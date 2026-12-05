@@ -95,7 +95,9 @@ go run ./cmd/godoku \
 
 在 CI 中设置 `GODOKU_REF_ROOT`/`GODOKU_REF_DATA` 后，以下页面验证为逐字节相同：`wiki:welcome`、`wiki:dokuwiki`、`no:such:page`、`start`。
 
-`wiki:syntax` 未纳入严格测试：它内嵌 `{{rss>http://slashdot.org/index.rss ...}}`，PHP 每次请求都会实时抓取该外部 feed，**PHP 自己连续两次请求的响应字节就不同**，因此不存在可对齐的确定性输出。这是外部易变数据，而非渲染差异。
+`wiki:syntax` 未纳入严格测试：它内嵌 `{{rss>http://slashdot.org/index.rss ...}}`，PHP 每次请求都会实时抓取该外部 feed，**PHP 自己连续两次请求的响应字节就不同**，因此不存在可对齐的确定性输出。
+
+Go 的 RSS 渲染同样是**实时抓取**（`internal/parser/rss.go`，SimplePie 等价的 RDF/RSS2/Atom 解析、按日期倒序、author/date/details 渲染），不是冻结快照。实测：让 PHP 与 Go 抓取同一个固定 feed 时，`wiki:syntax` 的 `<ul class="rss">…</ul>` 区块逐字节相同（已用真实服务验证）。金色测试通过 `Config.FeedFetch` 注入确定性 feed 数据以避免依赖外部网络。
 
 各层的字节级兼容范围与尚未消除的差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`。
 
