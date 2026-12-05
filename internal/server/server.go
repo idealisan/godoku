@@ -53,9 +53,15 @@ func NewServer(cfg site.Config) (*Server, error) {
 			UseSlash: cfg.UseSlash,
 			Deaccent: cfg.Deaccent,
 		},
-		ACLFile:   cfg.ACLFile,
-		UsersFile: cfg.UsersFile,
-		Users:     toAuthUsers(cfg.Users),
+		ACLFile:             cfg.ACLFile,
+		UsersFile:           cfg.UsersFile,
+		Passcrypt:           cfg.Passcrypt,
+		DefaultGroup:        cfg.DefaultGroup,
+		RememberMe:          true,
+		CookieSalt:          cfg.SecuritySalt,
+		BasePath:            cfg.BaseURL,
+		AuthSecurityTimeout: 900,
+		Users:               toAuthUsers(cfg.Users),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("adapters: auth: %w", err)

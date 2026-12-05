@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/idealisan/godoku/internal/auth"
 	"github.com/idealisan/godoku/internal/phpcompat"
 )
 
@@ -14,6 +15,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := withServer(r.Context(), s)
 	user, present := userFromRequest(r)
 	ctx = withRequest(ctx, user, present)
+	if s.Auth != nil {
+		ctx = auth.WithHTTPContext(ctx, w, r)
+	}
 	switch {
 	case r.URL.Path == "/lib/exe/xmlrpc.php":
 		s.serveXMLRPC(w, r.WithContext(ctx))

@@ -11,6 +11,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/idealisan/godoku/internal/wiki"
@@ -50,8 +51,26 @@ type Config struct {
 	// conf/users.auth.php file with LoadUsers.
 	Users map[string]UserInfo
 	// UsersFile is the path to conf/users.auth.php. When set, CreateUser and
-	// DeleteUsers persist changes there.
+	// DeleteUsers read and rewrite this file like authplain does. An empty
+	// path disables user modification (PHP's auth backend is then read-only).
 	UsersFile string
+	// DefaultGroup is $conf['defaultgroup'], assigned to new users when no
+	// group is supplied. Defaults to "user".
+	DefaultGroup string
+	// Passcrypt mirrors $conf['passcrypt']. Empty means "bcrypt".
+	Passcrypt string
+	// CookieSalt is the secret used to encrypt the credential cookie. It
+	// corresponds to data/meta/_htcookiesalt2 in PHP. Empty disables cookie
+	// encryption; session-only login still works.
+	CookieSalt string
+	// RememberMe mirrors $conf['rememberme']. When false, cookies are bound
+	// to the current session and expire when the browser closes.
+	RememberMe bool
+	// AuthSecurityTimeout mirrors $conf['auth_security_timeout'] (seconds).
+	// Zero means recheck the password on every cookie-based login.
+	AuthSecurityTimeout int
+	// BasePath is DOKU_REL, used as the default cookie path.
+	BasePath string
 }
 
 // UserInfo is the subset of a DokuWiki user record needed for WhoAmI and
@@ -62,13 +81,32 @@ type UserInfo struct {
 	Groups []string
 }
 
+// userRecord adds the password hash to the fields exposed by UserInfo.
+type userRecord struct {
+	UserInfo
+	Pass      string
+	Protected bool
+}
+
+// sessionInfo mirrors $_SESSION[DOKU_COOKIE]['auth'].
+type sessionInfo struct {
+	User    string
+	PassSHA string // sha1 of the encrypted cookie password
+	Info    UserInfo
+	Time    time.Time
+}
+
 // Auth implements wiki.Auth.
 type Auth struct {
 	cfg   Config
 	acl   []aclRule
 	users map[string]UserInfo
-	st    *userStore
-	mu    sync.RWMutex
+	// records holds the full user database loaded from UsersFile, including
+	// password hashes. It is nil until loadUsersFile is called.
+	records map[string]userRecord
+	mu      sync.RWMutex
+	// sessions holds login state keyed by a browser/session identifier.
+	sessions map[string]sessionInfo
 }
 
 // aclRule is one parsed ACL line (after %USER% / %GROUP% expansion).
@@ -88,11 +126,19 @@ func New(cfg Config) (*Auth, error) {
 	for k, v := range cfg.Users {
 		users[k] = v
 	}
-	if cfg.UsersFile == "" {
-		cfg.UsersFile = cfg.ACLFile
+	a := &Auth{cfg: cfg, users: users, sessions: make(map[string]sessionInfo)}
+	if cfg.UsersFile != "" {
+		records, err := readUserFile(cfg.UsersFile)
+		if err != nil {
+			return nil, err
+		}
+		a.records = records
+		for user, record := range records {
+			if _, ok := users[user]; !ok {
+				users[user] = record.UserInfo
+			}
+		}
 	}
-	a := &Auth{cfg: cfg, users: users}
-	a.st = newUserStore(cfg, users)
 	if cfg.ACLFile != "" {
 		lines, err := readACLFile(cfg.ACLFile)
 		if err != nil {

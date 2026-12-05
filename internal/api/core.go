@@ -4,14 +4,15 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/idealisan/godoku/internal/auth"
 	"github.com/idealisan/godoku/internal/phpcompat"
 	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
@@ -906,27 +907,32 @@ func sLegacyACLCheck(ctx context.Context, args []Value) (Value, error) {
 	return sACLCheck(ctx, normalized)
 }
 
-// sLogin / sLogoff mirror ApiCore::login()/logoff(): without ACL they return
-// 0, otherwise the result of the injected authentication backend.
+// sLogin mirrors ApiCore::login(): it delegates credential verification to
+// wiki.Auth and returns 1 on success, 0 on failure. Without an auth backend
+// (or with useacl=0) PHP returns 0, which is what we do here too.
 func sLogin(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
-	if !s.Config.UseACL || s.Auth == nil {
+	if !s.Config.UseACL || s.Auth == nil || len(args) < 2 {
 		return Int(0), nil
 	}
-	if len(args) < 2 {
-		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument pass"}
-	}
-	ok, err := s.Auth.Login(ctx, args[0].phpString(), args[1].phpString())
+	user := stripControl(args[0].phpString())
+	pass := stripControl(args[1].phpString())
+	ok, err := s.Auth.Login(ctx, user, pass)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	return Bool(ok), nil
+	if ok {
+		return Int(1), nil
+	}
+	return Int(0), nil
 }
 
-func sLogoff(ctx context.Context, args []Value) (Value, error) {
+// sLogoff mirrors ApiCore::logoff(): 1 when an auth backend is available,
+// otherwise 0.
+func sLogoff(ctx context.Context, _ []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
@@ -935,9 +941,18 @@ func sLogoff(ctx context.Context, args []Value) (Value, error) {
 		return Int(0), nil
 	}
 	if err := s.Auth.Logoff(ctx); err != nil {
-		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+		return Int(0), nil
 	}
 	return Int(1), nil
+}
+
+func stripControl(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
@@ -971,102 +986,92 @@ func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
 	), nil
 }
 
-// sCreateUser / sDeleteUsers mirror LegacyApiCore's deprecated user methods.
-// They require an admin and a wiki.Auth backend that supports user changes.
+// isAdmin reports whether the current request principal is a superuser,
+// mirroring PHP's auth_isadmin(). It uses wiki.Auth when available and falls
+// back to the server's explicit IsAdmin flag in tests.
+func isAdmin(ctx context.Context, s *Server) bool {
+	if s.Auth != nil {
+		p := currentPrincipal(ctx, s)
+		if s.Auth.IsMember(s.Config.Superuser, p) {
+			return true
+		}
+	}
+	return s.Config.IsAdmin
+}
+
+// sCreateUser mirrors LegacyApiCore::legacyCreateUser(): only admins may
+// create users, and the auth backend must support addUser.
 func sCreateUser(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
-	if !s.Config.IsAdmin && !currentPrincipal(ctx, s).Admin {
+	if !isAdmin(ctx, s) {
 		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to create users"}}
 	}
-	if s.Auth == nil {
-		return Nil(), &AccessDeniedError{RemoteError{
-			Code: 114, Message: "Authentication backend doesn't support addUser",
-		}}
+	if s.Auth == nil || len(args) < 1 || args[0].kind != kindStruct {
+		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Authentication backend can't do addUser"}}
 	}
-	if len(args) < 1 || args[0].kind != kindStruct {
-		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument userStruct"}
-	}
-	st := args[0]
-	user, _ := st.Get("user")
-	password, _ := st.Get("password")
-	name, _ := st.Get("name")
-	mail, _ := st.Get("mail")
-	groups, _ := st.Get("groups")
-	groupNames := make([]string, 0)
-	if groups.kind == kindArray {
-		for _, g := range groups.List() {
-			groupNames = append(groupNames, g.phpString())
+	structVal := args[0]
+	get := func(name string) string {
+		v, ok := structVal.Get(name)
+		if !ok || v.kind == kindNil {
+			return ""
 		}
+		return v.phpString()
 	}
-	// PHP validates these fields before calling the backend.
-	cleanUser := strings.TrimSpace(authCleanUser(user.phpString()))
-	cleanName := strings.TrimSpace(phpStripControlChars(invalidNameChars.ReplaceAllString(name.phpString(), "")))
-	cleanMail := strings.TrimSpace(phpStripControlChars(invalidNameChars.ReplaceAllString(mail.phpString(), "")))
-	if cleanUser == "" {
+	user := cleanUser(get("user"))
+	password := get("password")
+	name := get("name")
+	email := get("mail")
+	groups := get("groups")
+	if user == "" {
 		return Nil(), &RemoteError{Code: 401, Message: "Empty or invalid user given"}
 	}
-	if cleanName == "" {
+	if name == "" {
 		return Nil(), &RemoteError{Code: 402, Message: "Empty or invalid user name given"}
 	}
-	if !phpValidEmail(cleanMail) {
+	if email == "" || !strings.Contains(email, "@") {
 		return Nil(), &RemoteError{Code: 403, Message: "Empty or invalid mail address given"}
 	}
-	if err := s.Auth.CreateUser(ctx, cleanUser, password.phpString(), cleanName, cleanMail, strings.Join(groupNames, ",")); err != nil {
-		return Bool(false), nil
+	if err := s.Auth.CreateUser(ctx, user, password, name, email, groups); err != nil {
+		switch {
+		case errors.Is(err, auth.ErrUserExists):
+			return Bool(false), nil
+		case errors.Is(err, auth.ErrInvalidUser):
+			return Nil(), &RemoteError{Code: 401, Message: "Empty or invalid user given"}
+		case errors.Is(err, auth.ErrInvalidName):
+			return Nil(), &RemoteError{Code: 402, Message: "Empty or invalid user name given"}
+		case errors.Is(err, auth.ErrInvalidMail):
+			return Nil(), &RemoteError{Code: 403, Message: "Empty or invalid mail address given"}
+		default:
+			return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+		}
 	}
 	return Bool(true), nil
 }
 
+// sDeleteUsers mirrors LegacyApiCore::legacyDeleteUsers().
 func sDeleteUsers(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
 		return Nil(), err
 	}
-	if !s.Config.IsAdmin && !currentPrincipal(ctx, s).Admin {
+	if !isAdmin(ctx, s) {
 		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to delete users"}}
 	}
-	if s.Auth == nil {
-		return Nil(), &AccessDeniedError{RemoteError{
-			Code: 114, Message: "Authentication backend doesn't support delUser",
-		}}
+	if s.Auth == nil || len(args) < 1 || args[0].kind != kindArray {
+		return Bool(false), nil
 	}
-	if len(args) < 1 || args[0].kind != kindArray {
-		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument usernames"}
-	}
-	users := make([]string, 0)
-	for _, u := range args[0].List() {
-		users = append(users, authCleanUser(u.phpString()))
+	users := []string{}
+	for _, v := range args[0].List() {
+		users = append(users, v.phpString())
 	}
 	deleted, err := s.Auth.DeleteUsers(ctx, users)
 	if err != nil {
 		return Bool(false), nil
 	}
 	return Bool(len(deleted) > 0), nil
-}
-
-// authCleanUser mirrors authplain's cleanUser() with the API's default
-// case-sensitive backend: ':', '/' and ';' become underscores.
-var invalidNameChars = regexp.MustCompile(`[\x00-\x1f:<>&%,;]+`)
-
-func authCleanUser(s string) string {
-	return strings.NewReplacer(":", "_", "/", "_", ";", "_").Replace(s)
-}
-
-func phpStripControlChars(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 {
-			return -1
-		}
-		return r
-	}, s)
-}
-
-func phpValidEmail(s string) bool {
-	at := strings.LastIndexByte(s, '@')
-	return at > 0 && at < len(s)-1 && !strings.ContainsAny(s, " \t\r\n") && strings.Contains(s[at+1:], ".")
 }
 
 // readFile joins dataDir and a relative path and reads the file.

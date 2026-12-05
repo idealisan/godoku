@@ -7,10 +7,13 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/idealisan/godoku/internal/adapters"
+	"github.com/idealisan/godoku/internal/auth"
 	"github.com/idealisan/godoku/internal/parser"
 	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
@@ -247,5 +250,75 @@ func TestRealRendererNoPlaceholder(t *testing.T) {
 	}
 	if !strings.Contains(html, `<h1 class="sectionedit1" id="formatting_syntax">`) {
 		t.Errorf("missing section edit heading in %.300q", html)
+	}
+}
+
+// TestUserManagementMethods exercises createUser/deleteUsers and login/logoff
+// through the real auth backend backed by a temporary users.auth.php file.
+func TestUserManagementMethods(t *testing.T) {
+	dir := t.TempDir()
+	userFile := filepath.Join(dir, "users.auth.php")
+	header := "# users.auth.php\n# <?php exit()?>\n"
+	if err := os.WriteFile(userFile, []byte(header), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.New(auth.Config{
+		UseACL: true, UsersFile: userFile, DefaultGroup: "user",
+		Passcrypt: "bcrypt", Superuser: "admin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := testServer(t)
+	s.Auth = a
+	s.Config.UseACL = true
+	s.Config.Superuser = "admin"
+	ctx := withServer(context.Background(), s)
+	ctx = withRequest(ctx, "admin", true)
+
+	userStruct := Struct(
+		Member{"user", String("apiuser")},
+		Member{"password", String("apipass")},
+		Member{"name", String("API User")},
+		Member{"mail", String("api@example.com")},
+	)
+	v, err := s.call(ctx, "dokuwiki.createUser", []Value{userStruct})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Kind() != "bool" || !v.Bool() {
+		t.Fatalf("createUser = %v", v)
+	}
+	// Non-admin cannot create users.
+	anonCtx := withServer(context.Background(), s)
+	anonCtx = withRequest(anonCtx, "nobody", true)
+	_, err = s.call(anonCtx, "dokuwiki.createUser", []Value{userStruct})
+	ae, ok := err.(*AccessDeniedError)
+	if !ok || ae.Code != 114 {
+		t.Fatalf("non-admin createUser error = %#v", err)
+	}
+	// Login with the created account.
+	v, err = s.call(ctx, "core.login", []Value{String("apiuser"), String("apipass")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.phpInt() != 1 {
+		t.Fatalf("login = %d, want 1", v.phpInt())
+	}
+	v, err = s.call(ctx, "core.login", []Value{String("apiuser"), String("wrong")})
+	if err != nil || v.phpInt() != 0 {
+		t.Fatalf("bad login = %v, %v", v, err)
+	}
+	// Delete the user.
+	v, err = s.call(ctx, "dokuwiki.deleteUsers", []Value{Array(String("apiuser"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !v.Bool() {
+		t.Fatal("deleteUsers = false, want true")
+	}
+	v, err = s.call(ctx, "core.login", []Value{String("apiuser"), String("apipass")})
+	if err != nil || v.phpInt() != 0 {
+		t.Fatalf("login after delete = %v, %v", v, err)
 	}
 }

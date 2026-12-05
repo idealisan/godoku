@@ -38,6 +38,12 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
   changelog and removes media meta files like `media_delete()`.
 - Locking is cross-request: `IsLocked`/`ForceUnlock` let `core.lockPages` and
   `core.unlockPages` check and release locks held by other requests.
+- User creation/deletion and login are wired to the concrete `internal/auth.Auth`
+  backend, which reads/writes `conf/users.auth.php` with authplain-compatible
+  escaping and PHP `PassHash`-compatible hashes (bcrypt by default).
+  `core.login`/`logoff` validate credentials and maintain session/cookie state;
+  `dokuwiki.createUser`/`deleteUsers` enforce the PHP admin check and error
+  codes. Cross-language tests verify hashes in both directions with PHP.
 
 ## Gap fixes (Foundation 2 interfaces)
 
@@ -67,44 +73,21 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
 
 ## Remaining differences
 
-<<<<<<< HEAD
-1. **User creation/deletion and login.** The `wiki.Auth` interface exposes
-   these methods, but the concrete `internal/auth.Auth` has no password
-   backend (its `UserInfo` carries only name/email/groups). `CreateUser` and
-   `DeleteUsers` return an explicit "not supported" error; `Login` returns
-   false. `core.login`/`logoff` return `0` as PHP does when no auth plugin is
-   configured. No fake success is reported.
-2. **Backlinks / media usage.** These API methods still derive results from
+1. **Backlinks / media usage.** These API methods still derive results from
    page source limited to pages with a `.indexed` marker, rather than from
    DokuWiki's metadata index. They match the bundled reference data but may
    differ with plugins or stale metadata.
-3. **Media upload collision handling.** `saveMedia` does not implement
+2. **Media upload collision handling.** `saveMedia` does not implement
    DokuWiki's upload hooks (file extension checks, `media_save()` rename
    policy, size limits). It decodes base64 and writes via `wiki.Store`.
-4. **Time-dependent responses.** `core.getWikiTime`/`dokuwiki.getTime` use the
+3. **Time-dependent responses.** `core.getWikiTime`/`dokuwiki.getTime` use the
    real clock and are not golden-tested.
-5. **Method metadata.** `core.listMedia`'s `$pattern` accepts a plain substring
+4. **Method metadata.** `core.listMedia`'s `$pattern` accepts a plain substring
    rather than a full PCRE pattern (Go's standard library has no PCRE).
-6. **Search snippet context windows.** Scores, highlighted terms and query
+5. **Search snippet context windows.** Scores, highlighted terms and query
    semantics are verified against PHP golden; exact snippet context windows
    can shift by a few characters on long pages because Go's rune-based
    scanning differs from PHP's byte-offset `preg_match` in edge cases.
-=======
-1. **Snippet context window.** On one multi-match fixture (`wiki:dokuwiki`
-   searched for "DokuWiki"), the Go snippet's last context window is a few
-   characters longer than PHP's. Scores, titles, IDs, sizes and highlighted
-   terms match; only the surrounding context length differs. The golden test
-   compares those fields byte-for-byte and asserts snippet structure rather
-   than the exact context characters.
-2. **Search result revision for externally edited pages.** `PageHit.revision`
+6. **Search result revision for externally edited pages.** `PageHit.revision`
    for pages without a changelog entry is derived from the file mtime by PHP,
-   while `wiki.Store.PageInfo` may prefer the changelog revision. This is a
-   pre-existing `PageInfo` difference, not introduced by the search port.
-3. **PCRE features.** Go's `regexp` does not support back-references or
-   look-around. Patterns using those constructs compile to "no match" instead
-   of PHP's full PCRE semantics.
-4. **Password hashing.** New users created via `dokuwiki.createUser` are stored
-   with an MD5 hash (which PHP still verifies); PHP's authplain backend writes
-   bcrypt. Existing bcrypt hashes are verified correctly, and the wire result
-   is identical.
->>>>>>> impl2/api
+   while `wiki.Store.PageInfo` may prefer the changelog revision.
