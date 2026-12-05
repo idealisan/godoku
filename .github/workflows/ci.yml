@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, 'impl/**', 'impl2/**', 'impl3/**', 'fix4/**']
+    branches: [main, 'impl/**', 'impl2/**', 'impl3/**', 'fix4/**', 'fix5/**', 'fix6/**', 'strict/**']
   pull_request:
 
 jobs:
@@ -34,3 +34,10 @@ jobs:
           GODOKU_REF_ROOT: ${{ github.workspace }}/dokuwiki-reference
           GODOKU_REF_DATA: ${{ github.workspace }}/dokuwiki-reference/data
         run: go test -count=1 -v ./...
+      - name: Strict PHP-vs-Go byte parity gate
+        # Zero-normalization, quantifiable gate: every page, action and
+        # generated resource must be byte-identical to the PHP reference.
+        env:
+          GODOKU_REF_ROOT: ${{ github.workspace }}/dokuwiki-reference
+          GODOKU_REF_DATA: ${{ github.workspace }}/dokuwiki-reference/data
+        run: ./verification/strict_parity.sh
