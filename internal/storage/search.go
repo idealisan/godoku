@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/idealisan/godoku/internal/wiki"
 	"golang.org/x/text/cases"
@@ -71,10 +72,100 @@ func tokenLength(token string) int {
 	return n
 }
 
+// isAsianRune reports whether r belongs to any Unicode range in
+// dokuwiki\Utf8\Asian::REGEXP. Those characters are treated as single words by
+// PHP's tokenizer because many Asian scripts do not separate words with
+// spaces. The ranges below mirror Asian.php exactly, including the small
+// Hiragana/Katakana ranges that may be followed by one combining character.
+func isAsianRune(r rune) bool {
+	switch {
+	case r >= 0x0E00 && r <= 0x0E7F: // Thai
+		return true
+	case r >= 0x2E80 && r <= 0x3040: // CJK -> Hangul
+		return true
+	case r >= 0x309D && r <= 0x30A0:
+		return true
+	case r >= 0x30FD && r <= 0x31EF:
+		return true
+	case r >= 0x3200 && r <= 0xD7AF:
+		return true
+	case r >= 0xF900 && r <= 0xFAFF: // CJK Compatibility Ideographs
+		return true
+	case r >= 0xFE30 && r <= 0xFE4F: // CJK Compatibility Forms
+		return true
+	// CJK Extension B/C/D and Compatibility Supplement (astral planes).
+	case r >= 0x20000 && r <= 0x2A6DF:
+		return true
+	case r >= 0x2A700 && r <= 0x2B73F:
+		return true
+	case r >= 0x2B740 && r <= 0x2B81F:
+		return true
+	case r >= 0x2F800 && r <= 0x2FA1F:
+		return true
+	}
+	// The regexp treats a handful of Hiragana/Katakana characters as a single
+	// two-character word when followed by a combining mark. For tokenization
+	// purposes it is enough to mark both the lead and the trailing combining
+	// range as Asian; a lead followed by e.g. an ASCII letter is still split.
+	switch r {
+	case 0x3042, 0x3044, 0x3046, 0x3048, 0x304A, 0x304E, 0x3050,
+		0x3052, 0x3054, 0x3056, 0x3058, 0x305A, 0x305C, 0x305E, 0x3060,
+		0x3062, 0x3064, 0x3066, 0x3068, 0x306A, 0x306C, 0x306E, 0x3070,
+		0x3072, 0x3074, 0x3076, 0x3078, 0x307A, 0x307C, 0x307E, 0x3080,
+		0x3082, 0x3084, 0x3086, 0x3088, 0x3089, 0x308A, 0x308B, 0x308C,
+		0x308D, 0x308F, 0x3090, 0x3091, 0x3092, 0x3093, 0x3094,
+		0x30A2, 0x30A4, 0x30A6, 0x30A8, 0x30AA, 0x30AC, 0x30AE, 0x30B0,
+		0x30B2, 0x30B4, 0x30B6, 0x30B8, 0x30BA, 0x30BC, 0x30BE, 0x30C0,
+		0x30C2, 0x30C4, 0x30C6, 0x30C8, 0x30CA, 0x30CC, 0x30CE, 0x30D0,
+		0x30D2, 0x30D4, 0x30D6, 0x30D8, 0x30DA, 0x30DC, 0x30DE, 0x30DF,
+		0x30E0, 0x30E1, 0x30E2, 0x30E4, 0x30E6, 0x30E8, 0x30E9, 0x30EA,
+		0x30EB, 0x30EC, 0x30ED, 0x30EF, 0x30F0, 0x30F1, 0x30F2, 0x30F3,
+		0x30F4, 0x30F7, 0x30F8, 0x30F9, 0x30FA:
+		return true
+	}
+	if r >= 0x3041 && r <= 0x309C || r >= 0x30A1 && r <= 0x30FC || r >= 0x31F0 && r <= 0x31FF {
+		return true
+	}
+	return false
+}
+
+// separateAsianWords mirrors Asian::separateAsianWords(): each run of Asian
+// characters becomes its own whitespace-delimited token.
+func separateAsianWords(text string) string {
+	if !hasNonASCIINonSpace(text) {
+		return text
+	}
+	var b strings.Builder
+	for _, r := range text {
+		if isAsianRune(r) {
+			b.WriteByte(' ')
+			b.WriteRune(r)
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func hasNonASCIINonSpace(s string) bool {
+	for _, r := range s {
+		if r > 0x7F {
+			return true
+		}
+	}
+	return false
+}
+
 // getWords mirrors Tokenizer::getWords(text, wcOk) for wcOk=false (indexing):
 // case-normalize, replace specials with spaces, split on whitespace, drop
 // tokens shorter than MINWORDLENGTH (numeric tokens exempt) and stopwords.
 func getWords(text string) []string {
+	// PHP calls Asian::separateAsianWords() before strtr()/stripspecials()
+	// whenever the text contains a character outside [0-9A-Za-z ].
+	if hasNonASCIINonSpace(text) {
+		text = separateAsianWords(text)
+	}
 	text = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ", "\u00ad", "").Replace(text)
 	text = searchStripSpecials(text)
 	fields := strings.Fields(text)
@@ -514,20 +605,18 @@ func buildSnippet(text string, highlight []string) string {
 			break
 		}
 		matchStart, matchEnd := all[first].start, all[first].end
-		// Try to extend to 3 matches (<=45 char gaps, different terms).
-		// PHP's (?!\N) lookaheads prevent the same term from matching twice
-		// in one regex match, so with a single term only re1 applies.
-		multiTerm := len(terms) > 1
-		if multiTerm {
-			if i2 := selectNext(matchEnd, 45, all[first].term); i2 >= 0 {
-				if i3 := selectNext(all[i2].end, 45, all[i2].term); i3 >= 0 {
-					matchEnd = all[i3].end
-				} else {
-					matchEnd = all[i2].end
-				}
-			} else if i2 := selectNext(matchEnd, 75, all[first].term); i2 >= 0 {
+		// PHP tries re3 (three matches with <=45 char gaps), then re2 (two
+		// with <=75), then re1. Its (?!\1) lookahead only rejects an
+		// *immediately* repeated identical capture, so the same term may
+		// appear again later in the same window.
+		if i2 := selectNext(matchEnd, 45, -1); i2 >= 0 {
+			if i3 := selectNext(all[i2].end, 45, -1); i3 >= 0 {
+				matchEnd = all[i3].end
+			} else {
 				matchEnd = all[i2].end
 			}
+		} else if i2 := selectNext(matchEnd, 75, -1); i2 >= 0 {
+			matchEnd = all[i2].end
 		}
 
 		idx := matchStart
@@ -585,28 +674,67 @@ func buildSnippet(text string, highlight []string) string {
 	return b.String()
 }
 
-// findMatchesInString returns byte offsets of all case-insensitive matches
-// of terms in s with unicode letter boundaries.
+// findMatchesInString returns byte offsets into s of all case-insensitive
+// matches of terms with Unicode-letter boundaries, mirroring PHP's
+// (?<!\pL)term(?!\pL) with mb_strtolower() case folding.
+//
+// Matching happens on runes so that multi-byte characters are never split:
+// lowercasing can change a rune's UTF-8 length (e.g. "İ" becomes "i" plus a
+// combining dot), so byte offsets from a lowercased copy cannot be used to
+// slice the original string. We keep a rune-index map back into s instead.
 func findMatchesInString(s string, terms []string) [][2]int {
 	type match struct{ start, end int }
 	var matches []match
-	lower := strings.ToLower(s)
+
+	// Build a rune view of s where every folded rune maps back to the byte
+	// offset of the original rune it came from. PHP's mb_strtolower can expand
+	// one rune into several (e.g. "İ" -> "i" + combining dot), so a plain
+	// []rune index is not enough to slice the original string safely.
+	type foldedRune struct {
+		r         rune
+		byteAt    int // byte offset in s of the original rune
+		byteAfter int // byte offset just after the original rune
+	}
+	origRunes := []rune(s)
+	var folded []foldedRune
+	off := 0
+	for _, r := range origRunes {
+		after := off + utf8.RuneLen(r)
+		for _, lr := range []rune(tokenLower.String(string(r))) {
+			folded = append(folded, foldedRune{lr, off, after})
+		}
+		off = after
+	}
+	lowerRunes := make([]rune, len(folded))
+	for i, f := range folded {
+		lowerRunes[i] = f.r
+	}
+
 	for _, term := range terms {
-		tl := strings.ToLower(strings.Trim(term, "*"))
-		if tl == "" {
+		tl := []rune(tokenLower.String(strings.Trim(term, "*")))
+		if len(tl) == 0 {
 			continue
 		}
-		for pos := 0; pos+len(tl) <= len(lower); pos++ {
-			if lower[pos:pos+len(tl)] != tl {
+		for pos := 0; pos+len(tl) <= len(lowerRunes); pos++ {
+			ok := true
+			for j, ch := range tl {
+				if lowerRunes[pos+j] != ch {
+					ok = false
+					break
+				}
+			}
+			if !ok {
 				continue
 			}
-			if pos > 0 && unicodeLetter(rune(lower[pos-1])) {
+			if pos > 0 && unicodeLetter(lowerRunes[pos-1]) {
 				continue
 			}
-			if pos+len(tl) < len(lower) && unicodeLetter(rune(lower[pos+len(tl)])) {
+			if pos+len(tl) < len(lowerRunes) && unicodeLetter(lowerRunes[pos+len(tl)]) {
 				continue
 			}
-			matches = append(matches, match{pos, pos + len(tl)})
+			start := folded[pos].byteAt
+			end := folded[pos+len(tl)-1].byteAfter
+			matches = append(matches, match{start, end})
 		}
 	}
 	sort.Slice(matches, func(i, j int) bool {

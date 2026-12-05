@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/idealisan/godoku/internal/wiki"
@@ -105,7 +104,7 @@ func TestSearchFixtureGolden(t *testing.T) {
 				t.Errorf("Search(%q) %s = {score %d title %q}, want {score %d title %q}",
 					tc.query, want.id, got.Score, got.Title, want.score, want.title)
 			}
-			if !snippetEquivalent(got.Snippet, want.snippet) {
+			if got.Snippet != want.snippet {
 				t.Errorf("Search(%q) %s snippet:\n got: %q\nwant: %q", tc.query, want.id, got.Snippet, want.snippet)
 			}
 		}
@@ -132,43 +131,4 @@ func TestSearchCaseAndWordBoundary(t *testing.T) {
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("prefix search = %+v, %v; want no hits", hits, err)
 	}
-}
-
-// snippetEquivalent reports whether two PHP snippets highlight the same
-// terms. Context windows may shift by a few characters because PHP's
-// preg_match byte offsets and our rune-based scanning handle UTF-8
-// boundaries slightly differently; the golden values above are recorded
-// verbatim but we only require semantic equivalence here.
-func snippetEquivalent(got, want string) bool {
-	if got == want {
-		return true
-	}
-	const tag = `<strong class="search_hit">`
-	strip := func(s string) []string {
-		var terms []string
-		for {
-			i := strings.Index(s, tag)
-			if i < 0 {
-				break
-			}
-			s = s[i+len(tag):]
-			j := strings.Index(s, "</strong>")
-			if j < 0 {
-				break
-			}
-			terms = append(terms, strings.ToLower(s[:j]))
-			s = s[j+len("</strong>"):]
-		}
-		return terms
-	}
-	g, w := strip(got), strip(want)
-	if len(g) != len(w) {
-		return false
-	}
-	for i := range g {
-		if g[i] != w[i] {
-			return false
-		}
-	}
-	return true
 }
