@@ -23,6 +23,7 @@ type Metadata struct {
 	LastChange  int64
 	Revision    int64
 	Description string
+	Abstract    string
 }
 
 // PageInfo is the file-backed metadata DokuWiki exposes for a page. It is

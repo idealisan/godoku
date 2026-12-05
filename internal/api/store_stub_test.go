@@ -22,10 +22,10 @@ type memStore struct {
 
 func newMemStore() *memStore {
 	return &memStore{
-		pages: make(map[wiki.PageID]string),
-		revs:  make(map[wiki.PageID][]wiki.Revision),
-		info:  make(map[wiki.PageID]wiki.PageInfo),
-		media: make(map[string][]byte),
+		pages:   make(map[wiki.PageID]string),
+		revs:    make(map[wiki.PageID][]wiki.Revision),
+		info:    make(map[wiki.PageID]wiki.PageInfo),
+		media:   make(map[string][]byte),
 		mediaIn: make(map[string]wiki.MediaInfo),
 	}
 }

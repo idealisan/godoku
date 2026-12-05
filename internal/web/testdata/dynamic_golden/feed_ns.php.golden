@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- generator="FeedCreator 1.8" -->
+<?xml-stylesheet href="http://127.0.0.1:8899/lib/exe/css.php?s=feed" type="text/css"?>
+<rdf:RDF
+    xmlns="http://purl.org/rss/1.0/"
+    xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    xmlns:slash="http://purl.org/rss/1.0/modules/slash/"
+    xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <channel rdf:about="http://127.0.0.1:8899/feed.php">
+        <title>DokuWiki - wiki</title>
+        <description></description>
+        <link>http://127.0.0.1:8899/</link>
+        <image rdf:resource="http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg" />
+       <dc:date>2026-12-05T00:00:26+00:00</dc:date>
+        <items>
+            <rdf:Seq>
+                <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff"/>
+            </rdf:Seq>
+        </items>
+    </channel>
+    <image rdf:about="http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg">
+        <title>DokuWiki</title>
+        <link>http://127.0.0.1:8899/</link>
+        <url>http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg</url>
+    </image>
+    <item rdf:about="http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff">
+        <dc:format>text/html</dc:format>
+        <dc:date>2026-12-04T15:06:37+00:00</dc:date>
+        <dc:creator>Anonymous (anonymous@undisclosed.example.com)</dc:creator>
+        <title>welcome - created - external edit</title>
+        <link>http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff</link>
+        <description>Welcome to your new DokuWiki
+
+Congratulations, your wiki is now up and running. Here are a few more tips to get you started.
+
+Enjoy your work with DokuWiki,
+
+-- the developers
+
+Create your first pages
+
+Your wiki needs to have a start page. As long as it doesn&#039;t exist, this link will be red:</description>
+    </item>
+</rdf:RDF>

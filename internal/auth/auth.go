@@ -9,8 +9,8 @@ package auth
 
 import (
 	"context"
-	"errors"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/idealisan/godoku/internal/wiki"
@@ -49,6 +49,9 @@ type Config struct {
 	// Users maps login names to their profile. It can be loaded from a
 	// conf/users.auth.php file with LoadUsers.
 	Users map[string]UserInfo
+	// UsersFile is the path to conf/users.auth.php. When set, CreateUser and
+	// DeleteUsers persist changes there.
+	UsersFile string
 }
 
 // UserInfo is the subset of a DokuWiki user record needed for WhoAmI and
@@ -64,6 +67,8 @@ type Auth struct {
 	cfg   Config
 	acl   []aclRule
 	users map[string]UserInfo
+	st    *userStore
+	mu    sync.RWMutex
 }
 
 // aclRule is one parsed ACL line (after %USER% / %GROUP% expansion).
@@ -83,7 +88,11 @@ func New(cfg Config) (*Auth, error) {
 	for k, v := range cfg.Users {
 		users[k] = v
 	}
+	if cfg.UsersFile == "" {
+		cfg.UsersFile = cfg.ACLFile
+	}
 	a := &Auth{cfg: cfg, users: users}
+	a.st = newUserStore(cfg, users)
 	if cfg.ACLFile != "" {
 		lines, err := readACLFile(cfg.ACLFile)
 		if err != nil {
@@ -208,7 +217,10 @@ func (a *Auth) WhoAmI(ctx context.Context) wiki.Principal {
 }
 
 func (a *Auth) decorate(p wiki.Principal) wiki.Principal {
-	if info, ok := a.users[p.User]; ok && len(p.Groups) == 0 {
+	a.mu.RLock()
+	info, ok := a.users[p.User]
+	a.mu.RUnlock()
+	if ok && len(p.Groups) == 0 {
 		p.Groups = append([]string{}, info.Groups...)
 	}
 	p.Admin = a.IsAdmin(p)
@@ -372,22 +384,3 @@ func containsString(haystack []string, needle string) bool {
 	}
 	return false
 }
-
-// CreateUser is not supported by this Auth instance: the configuration only
-// carries user profiles (name/email/groups), no password or auth backend.
-func (a *Auth) CreateUser(context.Context, string, string, string, string, string) error {
-	return errors.New("auth: user creation not supported by this backend")
-}
-
-// DeleteUsers is not supported by this Auth instance.
-func (a *Auth) DeleteUsers(context.Context, []string) ([]string, error) {
-	return nil, errors.New("auth: user deletion not supported by this backend")
-}
-
-// Login cannot validate credentials without a password backend.
-func (a *Auth) Login(context.Context, string, string) (bool, error) {
-	return false, nil
-}
-
-// Logoff is a no-op: the principal is supplied per request via context.
-func (a *Auth) Logoff(context.Context) error { return nil }

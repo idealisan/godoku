@@ -11,6 +11,17 @@ import (
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
+// MailConfig configures the transport used for account mails.
+type MailConfig struct {
+	SMTP         string
+	SMTPPort     int
+	SMTPUser     string
+	SMTPPassword string
+	SMTPTLS      bool
+	Sendmail     string
+	From         string
+}
+
 // Config configures a Handler.
 type Config struct {
 	// Store loads and stores wiki pages. Required. The full wiki.Store is used
@@ -20,6 +31,11 @@ type Config struct {
 	Store wiki.Store
 	// Renderer renders wiki markup into XHTML. Required.
 	Renderer wiki.Renderer
+	// Auth resolves users and ACLs. Optional; when nil the PHP default
+	// (no auth backend) forms and "not available" notices are shown.
+	Auth wiki.Auth
+	// Mail configures outgoing mail for register/resendpwd/profile_delete.
+	Mail MailConfig
 
 	// AssetsDir is the root of a DokuWiki installation (containing lib/).
 	// When empty, the complete lib/ tree embedded in the package is used.
@@ -57,6 +73,29 @@ type Config struct {
 	// (matching PHP's tpl_metaheaders()). Tests can set them explicitly.
 	TCSSeed     string
 	TJQuerySeed string
+
+	// ConfDir points at a DokuWiki conf/ directory. When set, style.ini
+	// overrides, plugin enable/disable state, users and ACLs are read from it.
+	ConfDir string
+	// CookieDir mirrors $conf['cookiedir'] (defaults to DOKU_REL).
+	CookieDir string
+	// UncompressedAssets disables the PHP default $conf['compress']=1 for
+	// css.php/js.php (useful for debugging).
+	UncompressedAssets bool
+	// CompressCSS / CompressJS mirror $conf['compress'] for the byte-compat
+	// compressed output; NewHandler sets both true unless UncompressedAssets
+	// is set.
+	CompressCSS bool
+	CompressJS  bool
+	// CSSDataURI mirrors $conf['cssdatauri'] (default 512): maximum byte size
+	// of images embedded as data: URIs in generated CSS.
+	CSSDataURI int
+	// CSSFeed is true when generating the feed stylesheet (s=feed).
+	CSSFeed bool
+	// JSLang is the $lang['js'] array embedded by js.php.
+	JSLang map[string]any
+	// FeedRecent mirrors $conf['recent']; default 15.
+	FeedRecent int
 
 	// JSInfo holds extra fields injected into the JSINFO object.
 	JSInfo map[string]any
