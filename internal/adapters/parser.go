@@ -135,6 +135,11 @@ func (r *ParserRenderer) expandSectionEdits(body string, rc wiki.RenderContext) 
 }
 
 func (r *ParserRenderer) sectionEditButton(edit sectionEdit, rc wiki.RenderContext) string {
+	// PHP html_secedit_get_button() suppresses buttons with an empty name
+	// (e.g. table pseudo-sections) while still emitting the EDIT comment.
+	if edit.Name == "" || edit.Hid == "" {
+		return ""
+	}
 	base := rc.BaseURL
 	if base == "" {
 		base = "/"

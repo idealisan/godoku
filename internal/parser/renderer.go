@@ -578,7 +578,10 @@ func (r *xhtmlRenderer) interwikiLink(match string, name any, wikiName, wikiURI 
 	class := regexpReplaceNonAlnum(wikiName)
 	isImage := false
 	label, img := r.renderLinkTitle(name)
-	if s, ok := name.(string); !ok || s == "" {
+	// PHP _getLinkTitle() falls back to the default title only when the
+	// supplied title is a string that trims to empty. A media title (array)
+	// always renders the image, so keep that label.
+	if s, ok := name.(string); ok && strings.TrimSpace(s) == "" {
 		label = hsc(wikiURI)
 	}
 	isImage = img

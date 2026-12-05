@@ -380,6 +380,16 @@ func (h *Handler) renderContext(id string) wiki.RenderContext {
 	rc.SiteURL = h.siteURL
 	rc.Lang = h.cfg.Lang
 	rc.Direction = h.cfg.Direction
+	rc.MediaSalt = h.cfg.MediaSalt
+	if h.cfg.TOPTocLevel > 0 {
+		rc.TOPTocLevel = h.cfg.TOPTocLevel
+	}
+	if h.cfg.MaxTocLevel > 0 {
+		rc.MaxTocLevel = h.cfg.MaxTocLevel
+	}
+	if h.cfg.TocMinHeads > 0 {
+		rc.TocMinHeads = h.cfg.TocMinHeads
+	}
 	rc.PageExists = func(id wiki.PageID) bool {
 		ok, err := h.cfg.Store.PageExists(context.Background(), id, 0)
 		return err == nil && ok

@@ -57,8 +57,14 @@ type Config struct {
 	Direction string // default "ltr"
 	Template  string // default "dokuwiki"
 	StartPage string // default "start"
-	Tagline   string
-	Sidebar   string // default "sidebar"
+	// MediaSalt is $conf['securitysalt']; used for media resize tokens.
+	MediaSalt string
+	// TOC thresholds (conf: toptoclevel, maxtoclevel, tocminheads).
+	TOPTocLevel int
+	MaxTocLevel int
+	TocMinHeads int
+	Tagline     string
+	Sidebar     string // default "sidebar"
 	// ThemeColor is emitted in the theme-color meta tag. Default "#008800".
 	ThemeColor string
 	// License is the DokuWiki license id (default "cc-by-nc-sa").
