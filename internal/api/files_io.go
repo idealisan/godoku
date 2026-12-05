@@ -25,7 +25,7 @@ func readGlobalChanges(s *Server, kind string) ([]storage.ChangesEntry, error) {
 	}
 	rel := []string{"meta", "_dokuwiki.changes"}
 	if kind == "media" {
-		rel = []string{"meta", "_dokuwiki.media.changes"}
+		rel = []string{"meta", "_media.changes"}
 	}
 	data, err := readFile(store.DataDir(), rel...)
 	if err != nil {
@@ -49,9 +49,16 @@ func readGlobalChanges(s *Server, kind string) ([]storage.ChangesEntry, error) {
 }
 
 // unlockPage releases a lock held for id, including locks acquired by a
-// different request, via wiki.Store.ForceUnlock.
+// different request, via the Store's cross-request lock API.
 func unlockPage(ctx context.Context, s *Server, id wiki.PageID) error {
-	return s.Store.ForceUnlock(ctx, id)
+	locked, err := s.Store.IsLocked(ctx, id)
+	if err != nil || !locked {
+		return os.ErrNotExist
+	}
+	if err := s.Store.ForceUnlock(ctx, id); err != nil {
+		return err
+	}
+	return nil
 }
 
 // indexedPages returns the set of page ids that have a .indexed marker in

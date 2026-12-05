@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -61,19 +63,19 @@ func sListMedia(ctx context.Context, args []Value) (Value, error) {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
 	sort.Strings(ids)
+	var re *regexp.Regexp
+	if pattern != "" {
+		re = compilePHPattern(pattern)
+		if re == nil {
+			// PHP's @preg_match() suppresses the warning and returns false,
+			// which search_media() treats as "no match".
+			return Array(), nil
+		}
+	}
 	items := make([]Value, 0, len(ids))
 	for _, id := range ids {
-		if pattern != "" {
-			// PHP uses preg_match with delimiters; Go has no PCRE. A plain
-			// substring match covers the common case without pretending to
-			// support arbitrary regexes.
-			needle := pattern
-			if len(needle) >= 2 && needle[0] == needle[len(needle)-1] {
-				needle = needle[1 : len(needle)-1]
-			}
-			if !strings.Contains(id, needle) {
-				continue
-			}
+		if re != nil && !re.MatchString(id) {
+			continue
 		}
 		info, err := s.Store.MediaInfo(ctx, id, 0)
 		if err != nil || !info.Exists {
@@ -89,6 +91,51 @@ func sListMedia(ctx context.Context, args []Value) (Value, error) {
 	}
 	_ = depth
 	return Array(items...), nil
+}
+
+// compilePHPattern converts a PCRE pattern with delimiters and modifiers into
+// a Go regexp. Unsupported patterns return nil, matching PHP's @preg_match().
+func compilePHPattern(pattern string) *regexp.Regexp {
+	if len(pattern) < 2 {
+		return nil
+	}
+	delim := pattern[0]
+	switch delim {
+	case '[', '{', '(', '<':
+		// Paired delimiters are not used by DokuWiki callers.
+		return nil
+	}
+	last := strings.LastIndexByte(pattern, delim)
+	if last <= 0 {
+		return nil
+	}
+	body := pattern[1:last]
+	mods := pattern[last+1:]
+	prefix := ""
+	for _, m := range mods {
+		switch m {
+		case 'i':
+			prefix += "i"
+		case 's':
+			prefix += "s"
+		case 'm':
+			prefix += "m"
+		case 'U':
+			prefix += "U"
+		case 'u':
+			// Go regexps are UTF-8 by default.
+		default:
+			return nil
+		}
+	}
+	if prefix != "" {
+		body = "(?" + prefix + ")" + body
+	}
+	re, err := regexp.Compile(body)
+	if err != nil {
+		return nil
+	}
+	return re
 }
 
 func sGetMedia(ctx context.Context, args []Value) (Value, error) {
@@ -107,11 +154,25 @@ func sGetMedia(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), err
 	}
+	rev = s.currentMediaRev(ctx, id, rev)
 	data, err := s.Store.ReadMedia(ctx, id, rev)
 	if err != nil {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
 	}
 	return String(base64.StdEncoding.EncodeToString(data)), nil
+}
+
+// currentMediaRev mirrors ApiCore::isCurrentMediaRev(): asking for the
+// current file's mtime is normalized to revision 0 so the live file is used.
+func (s *Server) currentMediaRev(ctx context.Context, id string, rev int64) int64 {
+	if rev == 0 {
+		return 0
+	}
+	info, err := s.Store.MediaInfo(ctx, id, 0)
+	if err == nil && info.Exists && info.ModTime == rev {
+		return 0
+	}
+	return rev
 }
 
 func sGetMediaInfo(ctx context.Context, args []Value) (Value, error) {
@@ -132,6 +193,7 @@ func sGetMediaInfo(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), err
 	}
+	rev = s.currentMediaRev(ctx, id, rev)
 	info, err := s.Store.MediaInfo(ctx, id, rev)
 	if err != nil || !info.Exists {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
@@ -143,8 +205,24 @@ func sGetMediaInfo(ctx context.Context, args []Value) (Value, error) {
 		hash = hex.EncodeToString(sum[:])
 	}
 	authorName := ""
-	_ = author
+	if author {
+		authorName = mediaAuthor(ctx, s, id, info.ModTime)
+	}
 	return mediaValue(id, rev, info, hash, authorName), nil
+}
+
+// mediaAuthor returns the user or IP recorded in the media changelog for rev.
+func mediaAuthor(ctx context.Context, s *Server, id string, rev int64) string {
+	entries, _ := readGlobalChanges(s, "media")
+	for _, e := range entries {
+		if e.Date == rev && e.ID == id {
+			if e.User != "" {
+				return e.User
+			}
+			return e.IP
+		}
+	}
+	return ""
 }
 
 func sGetMediaUsage(ctx context.Context, args []Value) (Value, error) {
@@ -237,6 +315,20 @@ func sGetRecentMediaChanges(ctx context.Context, args []Value) (Value, error) {
 	return Array(items...), nil
 }
 
+// uploadMimeExtensions mirrors conf/mime.conf: only these extensions may be
+// uploaded, exactly like media_save()'s getMimeTypes() whitelist.
+var uploadMimeExtensions = map[string]bool{}
+
+func init() {
+	for _, ext := range strings.Fields("jpg jpeg gif png webp ico mp3 ogg wav webm ogv mp4 vtt tgz tar gz bz2 zip rar 7z pdf ps rpm deb doc xls ppt rtf docx xlsx pptx sxw sxc sxi sxd odc odf odg odi odp ods odt svg") {
+		uploadMimeExtensions[ext] = true
+	}
+}
+
+func mediaSaveError(msg string) error {
+	return &RemoteError{Code: 236, Message: "Failed to save media: " + msg}
+}
+
 func sSaveMedia(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
@@ -246,9 +338,16 @@ func sSaveMedia(ctx context.Context, args []Value) (Value, error) {
 		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument base64"}
 	}
 	overwrite := len(args) > 2 && args[2].phpBool()
-	id, err := checkMedia(ctx, s, args[0].phpString(), 4)
-	if err != nil && id == "" {
-		return Nil(), err
+	id, aclErr := checkMedia(ctx, s, args[0].phpString(), 0)
+	if id == "" {
+		return Nil(), aclErr
+	}
+	// media_save() checks AUTH_UPLOAD itself and reports it as a 236 fault.
+	if s.Auth != nil {
+		perm := s.Auth.CheckAccess(ctx, wiki.PageID(mediaACLPath(id)), currentPrincipal(ctx, s))
+		if perm < 8 {
+			return Nil(), mediaSaveError("You don't have permissions to upload files.")
+		}
 	}
 	encoded := strings.NewReplacer("\n", "", "\r", "", "-", "+", "_", "/", " ", "+").Replace(args[1].phpString())
 	data, err := base64.StdEncoding.DecodeString(encoded)
@@ -258,15 +357,52 @@ func sSaveMedia(ctx context.Context, args []Value) (Value, error) {
 	if len(data) == 0 {
 		return Nil(), &RemoteError{Code: 235, Message: "Empty file given"}
 	}
+	dot := strings.LastIndexByte(id, '.')
+	if dot < 0 || !uploadMimeExtensions[strings.ToLower(id[dot+1:])] {
+		return Nil(), mediaSaveError("Upload denied. This file extension is forbidden!")
+	}
 	info, err := s.Store.MediaInfo(ctx, id, 0)
 	if err == nil && info.Exists && !overwrite {
-		return Bool(false), nil
+		return Nil(), mediaSaveError("File already exists. Nothing done.")
+	}
+	if msg := mediaContentCheck(id, data); msg != "" {
+		return Nil(), mediaSaveError(msg)
 	}
 	edit := editMetadata(ctx, s, "", false)
 	if err := s.Store.WriteMedia(ctx, id, data, edit); err != nil {
-		return Nil(), &RemoteError{Code: 236, Message: "Failed to save media: " + err.Error()}
+		return Nil(), mediaSaveError(err.Error())
 	}
 	return Bool(true), nil
+}
+
+// mediaContentCheck ports media_contentcheck(): XSS-looking markup in the
+// first 256 bytes is rejected, and GIF/JPEG/PNG content must match its
+// extension. No configurable upload size limit exists in DokuWiki core.
+func mediaContentCheck(id string, data []byte) string {
+	prefix := data
+	if len(prefix) > 256 {
+		prefix = prefix[:256]
+	}
+	xss := regexp.MustCompile(`(?i)<(script|a|img|html|body|iframe)[\s>]`)
+	if xss.Match(prefix) {
+		return "The upload was blocked for possibly malicious content."
+	}
+	ext := strings.ToLower(id[strings.LastIndexByte(id, '.')+1:])
+	switch ext {
+	case "gif":
+		if !bytes.HasPrefix(data, []byte("GIF8")) {
+			return "The uploaded content did not match the .gif file extension."
+		}
+	case "jpg", "jpeg":
+		if !bytes.HasPrefix(data, []byte{0xFF, 0xD8, 0xFF}) {
+			return "The uploaded content did not match the .jpg file extension."
+		}
+	case "png":
+		if !bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}) {
+			return "The uploaded content did not match the .png file extension."
+		}
+	}
+	return ""
 }
 
 func sDeleteMedia(ctx context.Context, args []Value) (Value, error) {
@@ -287,7 +423,7 @@ func sDeleteMedia(ctx context.Context, args []Value) (Value, error) {
 	}
 	edit := editMetadata(ctx, s, "", false)
 	if err := s.Store.DeleteMedia(ctx, id, edit); err != nil {
-		return Nil(), &RemoteError{Code: 236, Message: "Failed to delete media: " + err.Error()}
+		return Nil(), &RemoteError{Code: 233, Message: "Failed to delete media file"}
 	}
 	return Bool(true), nil
 }
