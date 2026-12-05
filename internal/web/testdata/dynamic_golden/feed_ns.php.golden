@@ -11,7 +11,7 @@
         <description></description>
         <link>http://127.0.0.1:8899/</link>
         <image rdf:resource="http://127.0.0.1:8899/lib/exe/fetch.php?media=wiki:dokuwiki.svg" />
-       <dc:date>2026-12-05T02:23:17+00:00</dc:date>
+       <dc:date>2026-12-05T02:29:32+00:00</dc:date>
         <items>
             <rdf:Seq>
                 <rdf:li rdf:resource="http://127.0.0.1:8899/doku.php?id=wiki:simple&amp;rev=1796434067&amp;do=diff"/>

@@ -6,8 +6,20 @@
     <tagline></tagline>
     <link rel="alternate" type="text/html" href="http://127.0.0.1:8899/"/>
     <id>http://127.0.0.1:8899/</id>
-    <modified>2026-12-05T02:23:17+00:00</modified>
+    <modified>2026-12-05T02:29:32+00:00</modified>
     <generator>FeedCreator 1.8</generator>
+    <entry>
+        <title>golden - a small edit</title>
+        <link rel="alternate" type="text/html" href="http://127.0.0.1:8899/doku.php?id=test:golden&amp;rev=1796437714&amp;do=diff"/>
+        <created>2026-12-05T02:28:34+00:00</created>
+        <issued>2026-12-05T02:28:34+00:00</issued>
+        <modified>2026-12-05T02:28:34+00:00</modified>
+        <id>http://127.0.0.1:8899/doku.php?id=test:golden&amp;rev=1796437714&amp;do=diff</id>
+        <author>
+            <name>Anonymous</name>
+        </author>
+        <summary>second version</summary>
+    </entry>
     <entry>
         <title>meta - a small edit</title>
         <link rel="alternate" type="text/html" href="http://127.0.0.1:8899/doku.php?id=test:meta&amp;rev=1796436852&amp;do=diff"/>
@@ -31,17 +43,6 @@
             <name>Anonymous</name>
         </author>
         <summary>second version</summary>
-    </entry>
-    <entry>
-        <title>golden - a small edit</title>
-        <link rel="alternate" type="text/html" href="http://127.0.0.1:8899/doku.php?id=test:golden&amp;rev=1796434140&amp;do=diff"/>
-        <created>2026-12-05T01:29:00+00:00</created>
-        <issued>2026-12-05T01:29:00+00:00</issued>
-        <modified>2026-12-05T01:29:00+00:00</modified>
-        <id>http://127.0.0.1:8899/doku.php?id=test:golden&amp;rev=1796434140&amp;do=diff</id>
-        <author>
-            <name>Anonymous</name>
-        </author>
     </entry>
     <entry>
         <title>simple - created - external edit</title>
