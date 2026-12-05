@@ -4,13 +4,14 @@
 
 ## 项目目标
 
-本项目是一个 DokuWiki 的 Go 语言重新实现，目标是成为 PHP 版 DokuWiki 的**即插即用替代品**。这里的“兼容”是严格且完整的：
+本项目是一个 DokuWiki 的 Go 语言重新实现，长期目标是尽可能接近 PHP 版 DokuWiki 的即插即用替代品。当前兼容性以
+`docs/KNOWN_GAPS.md` 记录的已验证范围为准，尚未做到任意站点完整覆盖：
 
 - **Web 页面兼容**：页面渲染效果与 PHP 原版保持一致，力求在 HTML 输出上做到字节级（byte-for-byte）兼容。
 - **API 兼容**：Web API 的请求与响应行为与原版一致，同样追求字节级兼容，确保现有客户端无需任何改动即可使用。
 - **文件存储兼容**：底层数据目录、页面文件格式与组织方式与 PHP 版 DokuWiki 完全相同，可直接读写原有 data 目录，无需数据迁移。
 
-换言之，已有 DokuWiki 站点可以在不修改前端、插件调用方式以及数据文件的前提下，直接切换由 `godoku` 提供服务。
+对于上列已验证的核心路径，现有数据目录可以直接由 `godoku` 提供服务；第三方插件、特殊语法等场景仍可能存在差距。
 
 ## 参考项目
 
@@ -99,6 +100,8 @@ go run ./cmd/godoku \
 - 端到端测试经 cmd 的 mux 发 Web + XML-RPC/JSON-RPC 请求，逐字节比对 golden，
   覆盖 putPage 后的 meta/changelog、版本历史顺序、admin createUser、REMOTE_USER
   登录页面、fetch.php 资源引用与 clean URL。
+- 本轮修复生产接线：MediaExists 由 store 注入、PluginDir 贯穿 site/adapters/CLI、
+  脚注每请求从 1 开始；新增端到端测试覆盖真实媒体链接、INFO 插件列表与脚注重置。
 - CI 检出 `dokuwiki/dokuwiki` 参考仓库并设置 `GODOKU_REF_ROOT`/`GODOKU_REF_DATA`，
   安装 PHP 扩展，集成测试缺数据时直接失败，不再静默跳过。
 

@@ -20,6 +20,19 @@
 - **严格字节一致性**：`internal/web/strict_parity_test.go` 对 `wiki:welcome`、`wiki:dokuwiki`、
   `no:such:page`、`start` 做零归一化 PHP/Go 逐字节比较（CI 中设置 `GODOKU_REF_ROOT`/`GODOKU_REF_DATA`）。
 
+## 本轮修复（fix4/integration）
+
+- **MediaExists 生产接线**：`adapters.ParserRenderer.Render` 现在从 `wiki.Store.MediaInfo`
+  注入媒体存在性解析器，替换 parser 的硬编码 golden 媒体表；注入后 parser 不再回退
+  到硬编码媒体大小，存在的媒体不再被误判为 `wikilink2`。
+- **INFO 插件 PluginDir 接线**：`site.Config.PluginDir` 新增，默认从 `AssetsDir` 推导
+  `<root>/lib/plugins`；`adapters.ParserConfig` 与 `ParserRenderer.Render` 将其传给
+  parser.Config；`cmd/godoku` 增加 `-plugins` flag。生产 `~~INFO:syntaxplugins~~`
+  从真实 `plugin.info.txt` 列表渲染。
+- **脚注每请求重置**：`ParserRenderer.Render` 每次请求创建独立 parser 实例并调用
+  `SetFootnoteStart(1)`，避免进程级计数器跨请求漂移。
+- **端到端测试**：新增三项测试覆盖脚注重置、真实媒体链接与 INFO 插件列表。
+
 ## 仍未消除的差距
 
 1. **CSS/JS 压缩非逐字节一致**（web）：PHP 使用完整 Lessc/JSStrip，本实现为轻量
@@ -50,4 +63,5 @@
 
 当前实现对参考 DokuWiki 的**核心路径**已做到逐字节兼容并有 golden/CI 保障，但上述差距意味着
 尚不能宣称对任意 DokuWiki 站点（含第三方插件、特殊语法、外部 feed 依赖）完全即插即用。
+"全部字节兼容" 或 "完全即插即用" 的表述只适用于上列已验证范围，不能推广到任意站点。
 优先按影响面逐条消化差距，每次变更以 PHP 生成的 golden 为准并更新对应 `KNOWN_GAPS.md`。

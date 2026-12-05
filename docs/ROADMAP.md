@@ -64,6 +64,9 @@
 - [x] CI 检出 `dokuwiki/dokuwiki` 参考仓库、安装 PHP 扩展、设置 `GODOKU_REF_ROOT`/`GODOKU_REF_DATA`，集成测试缺数据时 `t.Fatal`，禁止 silent skip
 - [x] 端到端测试经 cmd 的 mux 发 Web+API 请求，逐字节比对 golden：页面视图、XML-RPC/JSON-RPC、
       putPage 后 meta/changelog、版本历史顺序、admin createUser、REMOTE_USER 登录页面、fetch.php 资源引用、clean URL
+- [x] 本轮集成接线（fix4/integration）：MediaExists 从 `wiki.Store.MediaInfo` 注入生产渲染；
+      `site.Config.PluginDir` + `-plugins` flag 驱动真实 `~~INFO:syntaxplugins~~` 插件列表；
+      每次渲染独立 parser 实例 + `SetFootnoteStart(1)` 消除脚注跨请求漂移；新增端到端测试。
 - [ ] 逐条消化 `docs/KNOWN_GAPS.md` 与各层 `KNOWN_GAPS.md` 的剩余差距（CSS/JS 压缩、插件 action、
       搜索片段窗口、media 上传钩子、解析器模式/语言覆盖、外部 feed 实时抓取等）
 

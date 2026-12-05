@@ -58,7 +58,33 @@ func (r *ParserRenderer) Render(ctx context.Context, rc wiki.RenderContext, text
 	}
 	base := r.Parser
 	if base == nil {
-		base = parser.New(parser.DefaultConfig())
+		base = parser.New(ParserConfig(r.Site, filled))
+	}
+	// Each request gets its own Parser instance so per-render state (footnote
+	// counters, section ids) cannot leak across requests. Pin the first
+	// footnote ID to 1 for every request, matching PHP's per-request static
+	// counter in p_wiki_xhtml(), rather than relying on a process-wide counter.
+	cfg := base.Config()
+	if cfg.PluginDir == "" {
+		// ParserConfig derives PluginDir from site.Config, but callers that
+		// inject their own Parser may not. Ensure production always passes
+		// the configured plugin directory to the ~~INFO:...~~ macro.
+		if dir := r.Site.PluginDirPath(); dir != "" {
+			cfg.PluginDir = dir
+		}
+	}
+	base = parser.New(cfg)
+	base.SetFootnoteStart(1)
+	if r.Store != nil {
+		store := r.Store
+		// Production media-existence resolver: the parser's hardcoded media
+		// table is only a golden-fixture fallback and must never override a
+		// real resolver. Injecting a non-nil func also disables the hardcoded
+		// size fallback in the parser renderer.
+		base.SetMediaExists(func(id string) bool {
+			info, err := store.MediaInfo(ctx, id, 0)
+			return err == nil && info.Exists
+		})
 	}
 	page, err := base.Render(ctx, filled, text)
 	if err != nil {

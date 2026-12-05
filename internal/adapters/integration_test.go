@@ -413,6 +413,73 @@ func TestEndToEndFetchPHPResource(t *testing.T) {
 	}
 }
 
+// TestRenderFootnotesStartAtOne verifies that two consecutive renders of the
+// same page both start footnote numbering at 1 (audit D#1). A process-wide
+// counter would drift to 2 on the second render.
+func TestRenderFootnotesStartAtOne(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+	rc := cfg.RenderContext("wiki:footnote_test")
+	text := "A footnote((first)) and another((second))."
+	for i := 1; i <= 2; i++ {
+		page, err := srv.Renderer.Render(context.Background(), rc, text)
+		if err != nil {
+			t.Fatalf("render %d: %v", i, err)
+		}
+		if !strings.Contains(page.Body, `href="#fn__1" id="fnt__1"`) {
+			t.Errorf("render %d does not start footnotes at 1: %s", i, page.Body)
+		}
+		if strings.Contains(page.Body, `fn__3`) {
+			t.Errorf("render %d leaked footnote counter from previous render: %s", i, page.Body)
+		}
+	}
+}
+
+// TestRenderMediaExistsFromStore verifies that production MediaExists comes
+// from wiki.Store rather than the parser's hardcoded golden media table
+// (audit A/F3). An existing SVG link must not be marked wikilink2.
+func TestRenderMediaExistsFromStore(t *testing.T) {
+	cfg := testConfig(t)
+	srv := serve(t, cfg)
+	rc := cfg.RenderContext("wiki:media_test")
+	page, err := srv.Renderer.Render(context.Background(), rc, "{{wiki:dokuwiki.svg?linkonly}} {{missing:none.pdf}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(page.Body, `media=wiki:dokuwiki.svg" class="media mediafile mf_svg wikilink2"`) {
+		t.Errorf("existing media marked missing: %s", page.Body)
+	}
+	if !strings.Contains(page.Body, `class="media mediafile mf_svg"`) {
+		t.Errorf("existing media link missing normal class: %s", page.Body)
+	}
+	if !strings.Contains(page.Body, `class="media mediafile mf_pdf wikilink2"`) {
+		t.Errorf("missing media not marked wikilink2: %s", page.Body)
+	}
+}
+
+// TestRenderInfoPluginsFromConfig verifies that site.Config.PluginDir reaches
+// the parser in production, so ~~INFO:syntaxplugins~~ lists real plugin
+// metadata instead of a hardcoded snapshot (audit A/F4).
+func TestRenderInfoPluginsFromConfig(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.PluginDir = filepath.Join("testdata", "plugins")
+	srv := serve(t, cfg)
+	rc := cfg.RenderContext("wiki:info_test")
+	page, err := srv.Renderer.Render(context.Background(), rc, "~~INFO:syntaxplugins~~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(page.Body, "no info about syntaxplugins") {
+		t.Fatalf("plugin dir was not wired to parser: %s", page.Body)
+	}
+	if !strings.Contains(page.Body, "Info Plugin") {
+		t.Errorf("INFO plugin output missing installed plugin: %s", page.Body)
+	}
+	if !strings.Contains(page.Body, "https://www.dokuwiki.org/plugin:info") {
+		t.Errorf("INFO plugin output missing plugin URL: %s", page.Body)
+	}
+}
+
 // firstDifference returns a short human-readable diff pointer.
 func firstDifference(want, got string) string {
 	n := len(want)
