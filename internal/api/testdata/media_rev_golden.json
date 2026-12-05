@@ -1,0 +1,22 @@
+{
+    "info": {
+        "id": "wiki:test-upload.png",
+        "revision": 1796429813,
+        "size": 76,
+        "permission": 8,
+        "isimage": true,
+        "hash": "257b357a9cbb9148bdb99708bf943e2e",
+        "author": ""
+    },
+    "old_info": {
+        "id": "wiki:test-upload.png",
+        "revision": 1796429812,
+        "size": 70,
+        "permission": 8,
+        "isimage": true,
+        "hash": "1798dfee72ee01747e2ca57ff513e8ef",
+        "author": ""
+    },
+    "old_revision": 1796429812,
+    "old_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="
+}

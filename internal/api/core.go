@@ -53,16 +53,18 @@ func checkPage(ctx context.Context, s *Server, id string, rev int64, existCheck 
 	return wiki.PageID(cleaned), nil
 }
 
-// currentPrincipal returns the request's authenticated principal: REMOTE_USER
-// plus the groups supplied by wiki.Auth.WhoAmI(). The old Config fields
-// RemoteUserGroup/UserGroups were an ambiguous mix and have been removed.
+// currentPrincipal returns the request's authenticated principal. The HTTP
+// layer seeds the context with wiki.Auth.RestorePrincipalFromRequest (the same
+// source used by the web UI), so group membership, admin and manager flags all
+// come from the auth backend. A REMOTE_USER header still overrides the login
+// name like PHP's $_SERVER['REMOTE_USER'].
 func currentPrincipal(ctx context.Context, s *Server) wiki.Principal {
 	user, present := remoteUser(ctx)
 	var p wiki.Principal
 	if s.Auth != nil {
 		p = s.Auth.WhoAmI(ctx)
 	}
-	if present {
+	if present && user != "" {
 		p.User = user
 	}
 	return p
@@ -119,11 +121,14 @@ func mediaValue(id string, rev int64, info wiki.MediaInfo, hash, author string) 
 }
 
 func changeValue(id string, r wiki.Revision) Value {
+	// PHP's PageChange keeps the changelog user and IP in separate fields;
+	// anonymous edits have an empty author and a populated ip column.
+	author, ip := r.User, r.IP
 	return Struct(
 		Member{"id", String(id)},
 		Member{"revision", Int(r.Rev)},
-		Member{"author", String(r.User)},
-		Member{"ip", String(r.IP)},
+		Member{"author", String(author)},
+		Member{"ip", String(ip)},
 		Member{"summary", String(r.Sum)},
 		Member{"type", String(r.Type)},
 		Member{"sizechange", Int(r.Size)},
@@ -155,10 +160,15 @@ func sGetPageText(ctx context.Context, args []Value, strict bool) (Value, error)
 	}
 	text, err := s.Store.ReadPage(ctx, id, rev)
 	if err != nil {
-		if strict {
-			return String(""), nil
+		if rev == 0 {
+			// PHP getPage(): for the current revision a non-existing page
+			// returns pageTemplate($page), not an error.
+			return String(pageTemplate(ctx, s, id, currentPrincipal(ctx, s))), nil
 		}
 		return String(""), nil
+	}
+	if text == "" && rev == 0 {
+		return String(pageTemplate(ctx, s, id, currentPrincipal(ctx, s))), nil
 	}
 	return String(text), nil
 }
@@ -207,6 +217,11 @@ func sGetPageHTML(ctx context.Context, args []Value, strict bool) (Value, error)
 	if s.Renderer == nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: "no renderer configured"}
 	}
+	// D-3: getPageHTML renders via p_wiki_xhtml(), which does not prepend a TOC
+	// and keeps section-edit markers as <!-- EDIT{...} --> comments (the
+	// html_secedit() button replacement only happens in the UI template).
+	// Set the renderer to API mode when it supports it; otherwise post-process
+	// the body to the same shape.
 	rc := wiki.DefaultRenderContext()
 	rc.PageID = id
 	rc.BaseURL = s.Config.BaseURL
@@ -215,7 +230,7 @@ func sGetPageHTML(ctx context.Context, args []Value, strict bool) (Value, error)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	return String(rendered.Body), nil
+	return String(apiPageHTML(rendered.Body)), nil
 }
 
 func sCoreGetPageHTML(ctx context.Context, args []Value) (Value, error) {
@@ -258,14 +273,27 @@ func sGetPageInfo(ctx context.Context, args []Value) (Value, error) {
 	}
 	authorName := ""
 	if author {
-		revs, _ := s.Store.ListRevisions(ctx, id)
-		for _, r := range revs {
-			if r.Rev == info.Revision {
-				authorName = r.User
+		// Read the raw changelog: PHP's Page::retrieveAuthor() uses the
+		// user column and falls back to the IP for anonymous edits.
+		for _, e := range readPageChanges(s, id) {
+			if e.Date == info.Revision {
+				authorName = e.User
 				if authorName == "" {
-					authorName = r.IP
+					authorName = e.IP
 				}
 				break
+			}
+		}
+		if authorName == "" {
+			revs, _ := s.Store.ListRevisions(ctx, id)
+			for _, r := range revs {
+				if r.Rev == info.Revision {
+					authorName = r.User
+					if authorName == "" {
+						authorName = r.IP
+					}
+					break
+				}
 			}
 		}
 	}
@@ -294,20 +322,46 @@ func sGetPageHistory(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
+	// Enrich from the raw changelog so IP / size-change are real values
+	// (F15). Store.ListRevisions only carries user and summary.
+	changes := readPageChanges(s, id)
+	changeByRev := make(map[int64]storage.ChangesEntry, len(changes))
+	for _, e := range changes {
+		changeByRev[e.Date] = e
+	}
+	for i := range revs {
+		if e, ok := changeByRev[revs[i].Rev]; ok {
+			revs[i].IP = e.IP
+			revs[i].Size = e.SizeChange
+			revs[i].Type = e.Type
+		}
+	}
 	// PHP getRevisions($first - 1, $conf['recent']) skips the current revision
-	// and returns the changelog in reverse order.
-	items := make([]Value, 0, len(revs))
+	// and returns the changelog in reverse order. "first" counts changelog
+	// lines from newest, so skip that many before collecting "recent" entries.
+	if first < 0 {
+		first = 0
+	}
+	limit := s.Config.Recent
+	if limit <= 0 {
+		limit = 20
+	}
+	items := make([]Value, 0, limit)
+	skipped := int64(0)
 	for i := len(revs) - 1; i >= 0; i-- {
 		r := revs[i]
 		if r.Rev == 0 {
 			continue
 		}
+		if skipped < first {
+			skipped++
+			continue
+		}
 		items = append(items, changeValue(string(id), r))
-		if len(items) >= s.Config.Recent {
+		if len(items) >= limit {
 			break
 		}
 	}
-	_ = first
 	return Array(items...), nil
 }
 
@@ -367,9 +421,6 @@ func sGetPageBackLinks(ctx context.Context, args []Value) (Value, error) {
 		if !indexed[string(candidate)] {
 			continue
 		}
-		if candidate == id {
-			continue
-		}
 		text, err := s.Store.ReadPage(ctx, candidate, 0)
 		if err != nil {
 			continue
@@ -404,10 +455,12 @@ func sListPages(ctx context.Context, args []Value) (Value, error) {
 	// depth 0 with empty namespace is the indexed "all pages" shortcut:
 	// PHP returns only pages that have been indexed (data/index/pages.index).
 	var ids []wiki.PageID
+	fromIndex := false
 	if cleaned == "" && depth == 0 {
 		indexed, err := readPageIndex(s)
 		if err == nil {
 			ids = indexed
+			fromIndex = true
 		} else {
 			ids, err = s.Store.ListPages(ctx, "")
 			if err != nil {
@@ -420,7 +473,9 @@ func sListPages(ctx context.Context, args []Value) (Value, error) {
 			return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 		}
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if !fromIndex {
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	}
 	items := make([]Value, 0, len(ids))
 	for _, id := range ids {
 		info, err := s.Store.PageInfo(ctx, id)
@@ -433,19 +488,27 @@ func sListPages(ctx context.Context, args []Value) (Value, error) {
 			sum := md5.Sum([]byte(phpcompat.Trim(text)))
 			hash = hex.EncodeToString(sum[:])
 		}
-		items = append(items, pageValue(id, 0, info, string(id), hash, ""))
+		rev := info.Revision
+		if info.ModTime > rev {
+			rev = info.ModTime
+		}
+		if rev == 0 {
+			rev = info.ModTime
+		}
+		items = append(items, pageValue(id, rev, info, string(id), hash, ""))
 	}
 	return Array(items...), nil
 }
 
-// readPageIndex reads DokuWiki's data/index/pages.index used by the depth=0
-// shortcut in core.listPages. It returns ids in insertion order.
+// readPageIndex reads DokuWiki's data/index/page.idx (the Indexer's "all
+// pages" index) used by the depth=0 shortcut and wiki.getAllPages. Each line
+// is one page id in insertion order.
 func readPageIndex(s *Server) ([]wiki.PageID, error) {
 	store, ok := s.Store.(interface{ DataDir() string })
 	if !ok {
 		return nil, fmt.Errorf("store has no data dir")
 	}
-	data, err := readFile(store.DataDir(), "index", "pages.index")
+	data, err := readFile(store.DataDir(), "index", "page.idx")
 	if err != nil {
 		return nil, err
 	}
@@ -456,10 +519,10 @@ func readPageIndex(s *Server) ([]wiki.PageID, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 2)
-		ids = append(ids, wiki.PageID(parts[0]))
+		ids = append(ids, wiki.PageID(line))
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	// PHP's Indexer::getAllPages() preserves the page.idx insertion order;
+	// callers that need a different order sort explicitly.
 	return ids, nil
 }
 
@@ -534,7 +597,17 @@ func sGetRecentPageChanges(ctx context.Context, args []Value) (Value, error) {
 	}
 	entries, err := readGlobalChanges(s, "changes")
 	if err != nil {
-		return Array(), nil
+		// Fixture data directories may lack the global changelog; fall back
+		// to per-page changelogs so IP / author remain real values (F15).
+		ids, listErr := s.Store.ListPages(ctx, "")
+		if listErr == nil {
+			for _, id := range ids {
+				for _, e := range readPageChanges(s, id) {
+					entries = append(entries, e)
+				}
+			}
+		}
+		sort.SliceStable(entries, func(i, j int) bool { return entries[i].Date > entries[j].Date })
 	}
 	items := make([]Value, 0)
 	for _, e := range entries {
@@ -542,7 +615,7 @@ func sGetRecentPageChanges(ctx context.Context, args []Value) (Value, error) {
 			continue
 		}
 		items = append(items, changeValue(e.ID, wiki.Revision{
-			Rev: e.Date, User: e.User, Sum: e.Summary, Type: e.Type, Size: e.SizeChange,
+			Rev: e.Date, User: e.User, IP: e.IP, Sum: e.Summary, Type: e.Type, Size: e.SizeChange,
 		}))
 		if len(items) >= s.Config.Recent {
 			break
@@ -597,11 +670,30 @@ func sGetPagelist(ctx context.Context, args []Value) (Value, error) {
 	if v, ok := opts.Get("hash"); ok {
 		withHash = v.phpBool()
 	}
-	ids, err := s.Store.ListPages(ctx, cleanID(ns))
+	depth := int64(1)
+	if v, ok := opts.Get("depth"); ok {
+		depth = v.phpInt()
+	}
+	var ids []wiki.PageID
+	// D-6: ns='' with depth=0 means "indexed pages only" in PHP's
+	// dokuwiki.getPagelist; otherwise the namespace tree is walked.
+	fromIndex := false
+	if cleanID(ns) == "" && depth == 0 {
+		if indexed, err := readPageIndex(s); err == nil {
+			ids = indexed
+			fromIndex = true
+		} else {
+			ids, err = s.Store.ListPages(ctx, "")
+		}
+	} else {
+		ids, err = s.Store.ListPages(ctx, cleanID(ns))
+	}
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if !fromIndex {
+		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	}
 	items := make([]Value, 0, len(ids))
 	for _, id := range ids {
 		info, err := s.Store.PageInfo(ctx, id)
@@ -615,6 +707,9 @@ func sGetPagelist(ctx context.Context, args []Value) (Value, error) {
 			hash = hex.EncodeToString(sum[:])
 		}
 		rev := info.Revision
+		if info.ModTime > rev {
+			rev = info.ModTime
+		}
 		if rev == 0 {
 			rev = info.ModTime
 		}
@@ -874,7 +969,8 @@ func sACLCheck(ctx context.Context, args []Value) (Value, error) {
 			current = p.User
 		}
 	}
-	if !s.Config.IsAdmin && cleanUser(user) != cleanUser(current) {
+	admin := isAdmin(ctx, s)
+	if !admin && cleanUser(user) != cleanUser(current) {
 		return Nil(), &AccessDeniedError{RemoteError{
 			Code: 114, Message: "Only admins are allowed to check ACL for other users",
 		}}
@@ -885,9 +981,9 @@ func sACLCheck(ctx context.Context, args []Value) (Value, error) {
 			groups = append(groups, g.phpString())
 		}
 	} else if s.Auth != nil {
-		groups = s.Auth.WhoAmI(ctx).Groups
+		groups = currentPrincipal(ctx, s).Groups
 	}
-	p := wiki.Principal{User: user, Groups: groups, Admin: s.Config.IsAdmin}
+	p := wiki.Principal{User: user, Groups: groups, Admin: admin}
 	if s.Auth == nil {
 		return Int(8), nil
 	}
@@ -960,41 +1056,53 @@ func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), err
 	}
-	user, _ := remoteUser(ctx)
-	if user == "" && s.Auth != nil {
-		user = s.Auth.WhoAmI(ctx).User
-	}
-	if user == "" {
+	p := currentPrincipal(ctx, s)
+	if p.User == "" {
 		return Nil(), &AccessDeniedError{RemoteError{Code: faultAccessDenied, Message: "No user available"}}
 	}
-	groups := []Value{}
-	isadmin := false
+	// php User::__construct() fills name/mail/groups from USERINFO (or the
+	// auth backend) and derives isadmin/ismanager with auth_isadmin() and
+	// auth_isManager(). Use the same wiki.Auth so API and web UI agree.
+	name, mail := p.Name, p.Mail
 	if s.Auth != nil {
-		p := s.Auth.WhoAmI(ctx)
-		for _, g := range p.Groups {
-			groups = append(groups, String(g))
+		if info, ok := s.Auth.UserInfo(ctx, p.User); ok {
+			if name == "" {
+				name = info.Name
+			}
+			if mail == "" {
+				mail = info.Mail
+			}
+			if len(p.Groups) == 0 {
+				p.Groups = info.Groups
+			}
+			p.Admin = s.Auth.IsAdmin(p)
+			p.Manager = s.Auth.IsManager(p)
+		} else {
+			p.Admin = s.Auth.IsAdmin(p)
+			p.Manager = s.Auth.IsManager(p)
 		}
-		isadmin = p.Admin
+	}
+	groups := make([]Value, 0, len(p.Groups))
+	for _, g := range p.Groups {
+		groups = append(groups, String(g))
 	}
 	return Struct(
-		Member{"login", String(user)},
-		Member{"name", String("")},
-		Member{"mail", String("")},
+		Member{"login", String(p.User)},
+		Member{"name", String(name)},
+		Member{"mail", String(mail)},
 		Member{"groups", Array(groups...)},
-		Member{"isadmin", Bool(isadmin)},
-		Member{"ismanager", Bool(false)},
+		Member{"isadmin", Bool(p.Admin)},
+		Member{"ismanager", Bool(p.Manager)},
 	), nil
 }
 
 // isAdmin reports whether the current request principal is a superuser,
-// mirroring PHP's auth_isadmin(). It uses wiki.Auth when available and falls
-// back to the server's explicit IsAdmin flag in tests.
+// mirroring PHP's auth_isadmin(). It delegates to wiki.Auth.IsAdmin (which
+// checks the superuser rule and the principal's Admin flag) rather than to
+// Config.Superuser, whose empty value would otherwise mean "no admins".
 func isAdmin(ctx context.Context, s *Server) bool {
 	if s.Auth != nil {
-		p := currentPrincipal(ctx, s)
-		if s.Auth.IsMember(s.Config.Superuser, p) {
-			return true
-		}
+		return s.Auth.IsAdmin(currentPrincipal(ctx, s))
 	}
 	return s.Config.IsAdmin
 }
@@ -1024,7 +1132,21 @@ func sCreateUser(ctx context.Context, args []Value) (Value, error) {
 	password := get("password")
 	name := get("name")
 	email := get("mail")
-	groups := get("groups")
+	// PHP's authplain createUser expects a comma-separated group string.
+	// A string groups value passes through; an array is joined element by
+	// element with phpString() semantics (F06).
+	groups := ""
+	if gv, ok := structVal.Get("groups"); ok && gv.kind != kindNil {
+		if gv.kind == kindArray {
+			parts := make([]string, 0, len(gv.List()))
+			for _, item := range gv.List() {
+				parts = append(parts, item.phpString())
+			}
+			groups = strings.Join(parts, ",")
+		} else {
+			groups = gv.phpString()
+		}
+	}
 	if user == "" {
 		return Nil(), &RemoteError{Code: 401, Message: "Empty or invalid user given"}
 	}

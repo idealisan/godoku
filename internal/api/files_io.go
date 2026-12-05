@@ -48,6 +48,65 @@ func readGlobalChanges(s *Server, kind string) ([]storage.ChangesEntry, error) {
 	return out, nil
 }
 
+// readPageChanges reads data/meta/<id>.changes newest-first. It exposes the
+// IP and size-change fields that wiki.Store.ListRevisions omits from its
+// wiki.Revision values. Emitting real changelog values is required by the
+// remote API's PageChange/MediaChange responses.
+func readPageChanges(s *Server, id wiki.PageID) []storage.ChangesEntry {
+	store, ok := s.Store.(interface{ DataDir() string })
+	if !ok {
+		return nil
+	}
+	rel := strings.ReplaceAll(string(id), ":", "/") + ".changes"
+	data, err := readFile(store.DataDir(), "meta", rel)
+	if err != nil {
+		return nil
+	}
+	out := make([]storage.ChangesEntry, 0)
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		e, err := storage.ParseChangesLine(line)
+		if err == nil {
+			out = append(out, e)
+		}
+	}
+	// Changelog files are append-only; PHP scans newest-first.
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// readMediaChanges reads data/media_meta/<id>.changes newest-first, exposing
+// IP and size-change that wiki.MediaRevision omits.
+func readMediaChanges(s *Server, id string) []storage.ChangesEntry {
+	store, ok := s.Store.(interface{ DataDir() string })
+	if !ok {
+		return nil
+	}
+	rel := strings.ReplaceAll(id, ":", "/") + ".changes"
+	data, err := readFile(store.DataDir(), "media_meta", rel)
+	if err != nil {
+		return nil
+	}
+	out := make([]storage.ChangesEntry, 0)
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		e, err := storage.ParseChangesLine(line)
+		if err == nil {
+			out = append(out, e)
+		}
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
 // unlockPage releases a lock held for id, including locks acquired by a
 // different request, via the Store's cross-request lock API.
 func unlockPage(ctx context.Context, s *Server, id wiki.PageID) error {
