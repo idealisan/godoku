@@ -128,24 +128,19 @@ func (h *Handler) serveAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveGenerated implements PHP-style asset generators. css.php/js.php and
-// jquery.php are served from the frozen golden output; manifest.php and
-// opensearch.php are generated from configuration so absolute URLs follow the
-// request. taskrunner.php returns the transparent 1x1 GIF web bug.
+// jquery.php are generated dynamically from the active theme, plugins and
+// configuration (see assets_gen.go); manifest.php and opensearch.php are
+// generated from configuration so absolute URLs follow the request.
+// taskrunner.php returns the transparent 1x1 GIF web bug.
 func (h *Handler) serveGenerated(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
 	case strings.HasSuffix(path, "/css.php"):
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=31536000")
-		h.writeGenerated(w, "css.txt")
+		h.serveCSS(w, r)
 	case strings.HasSuffix(path, "/js.php"):
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=31536000")
-		h.writeGenerated(w, "js.txt")
+		h.serveJS(w, r)
 	case strings.HasSuffix(path, "/jquery.php"):
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=31536000")
-		h.writeGenerated(w, "jquery.txt")
+		h.serveJQuery(w)
 	case strings.HasSuffix(path, "/manifest.php"):
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		fmt.Fprintf(w, `{"display":"standalone","scope":%q,"name":%q,"short_name":%q,"description":"","start_url":%q,"background_color":"#fff","theme_color":%q,"icons":[{"src":%q,"sizes":"17x17 512x512","type":"image/svg+xml"}]}`,
@@ -154,6 +149,8 @@ func (h *Handler) serveGenerated(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		fmt.Fprintf(w, "<?xml version=\"1.0\"?>\n<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n  <ShortName>%s</ShortName>\n  <Image width=\"16\" height=\"16\" type=\"image/x-icon\">%slib/tpl/%s/images/favicon.ico</Image>\n  <Url type=\"text/html\" template=\"%sdoku.php?do=search&amp;id={searchTerms}\" />\n  <Url type=\"application/x-suggestions+json\" template=\"%slib/exe/ajax.php?call=suggestions&amp;q={searchTerms}\" />\n</OpenSearchDescription>\n",
 			hsc(h.cfg.Title), h.siteURL, h.cfg.Template, h.siteURL, h.siteURL)
+	case strings.HasSuffix(path, "/feed.php"):
+		h.serveFeed(w, r)
 	case strings.HasSuffix(path, "/taskrunner.php"):
 		w.Header().Set("Content-Type", "image/gif")
 		w.Header().Set("Cache-Control", "no-cache")

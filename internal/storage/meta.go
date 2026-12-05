@@ -23,6 +23,7 @@ type MetaData struct {
 	Summary     string // current.last_change.sum
 	Revision    int64
 	Description string
+	Abstract    string
 	HasMetadata bool // a .meta file was present and decoded
 }
 
@@ -47,6 +48,7 @@ func metaFromPHP(root PHPValue) MetaData {
 	var m MetaData
 	m.HasMetadata = true
 	m.Title = cur.Get("title").AsString()
+	m.Abstract = cur.Get("description").Get("abstract").AsString()
 	m.User = cur.Get("user").AsString()
 	m.Creator = cur.Get("creator").AsString()
 
@@ -70,7 +72,7 @@ func metaFromPHPWiki(root PHPValue) wiki.Metadata {
 		Title: m.Title, Date: m.Date, Created: m.Created,
 		User: m.User, Creator: m.Creator, Summary: m.Summary,
 		LastChange: m.Revision, Revision: m.Revision,
-		Description: m.Description,
+		Description: m.Description, Abstract: m.Abstract,
 	}
 }
 
@@ -82,7 +84,7 @@ func fromWikiMetadata(m wiki.Metadata) MetaData {
 	return MetaData{
 		Title: m.Title, Date: m.Date, Created: m.Created,
 		User: m.User, Creator: m.Creator, Summary: m.Summary,
-		Revision: rev, Description: m.Description,
+		Revision: rev, Description: m.Description, Abstract: m.Abstract,
 	}
 }
 

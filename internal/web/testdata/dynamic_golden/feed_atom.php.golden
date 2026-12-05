@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- generator="FeedCreator 1.8" -->
+<?xml-stylesheet href="http://127.0.0.1:8899/lib/exe/css.php?s=feed" type="text/css"?>
+<feed version="0.3" xmlns="http://purl.org/atom/ns#">
+    <title>DokuWiki</title>
+    <tagline></tagline>
+    <link rel="alternate" type="text/html" href="http://127.0.0.1:8899/"/>
+    <id>http://127.0.0.1:8899/</id>
+    <modified>2026-12-05T00:00:26+00:00</modified>
+    <generator>FeedCreator 1.8</generator>
+    <entry>
+        <title>x</title>
+        <link rel="alternate" type="text/html" href="http://127.0.0.1:8899/doku.php?id=x&amp;rev=1796402385&amp;do=diff"/>
+        <created>2026-12-04T16:39:45+00:00</created>
+        <issued>2026-12-04T16:39:45+00:00</issued>
+        <modified>2026-12-04T16:39:45+00:00</modified>
+        <id>http://127.0.0.1:8899/doku.php?id=x&amp;rev=1796402385&amp;do=diff</id>
+        <author>
+            <name>Anonymous</name>
+        </author>
+        <summary>yy</summary>
+    </entry>
+    <entry>
+        <title>welcome - created - external edit</title>
+        <link rel="alternate" type="text/html" href="http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff"/>
+        <created>2026-12-04T15:06:37+00:00</created>
+        <issued>2026-12-04T15:06:37+00:00</issued>
+        <modified>2026-12-04T15:06:37+00:00</modified>
+        <id>http://127.0.0.1:8899/doku.php?id=wiki:welcome&amp;rev=1796396797&amp;do=diff</id>
+        <author>
+            <name>Anonymous</name>
+        </author>
+        <summary>Welcome to your new DokuWiki
+
+Congratulations, your wiki is now up and running. Here are a few more tips to get you started.
+
+Enjoy your work with DokuWiki,
+
+-- the developers
+
+Create your first pages
+
+Your wiki needs to have a start page. As long as it doesn&#039;t exist, this link will be red:</summary>
+    </entry>
+</feed>

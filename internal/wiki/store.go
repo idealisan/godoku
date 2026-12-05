@@ -27,11 +27,11 @@ type Store interface {
 	ReadMeta(ctx context.Context, id PageID) (Metadata, error)
 	WriteMeta(ctx context.Context, id PageID, m Metadata, merge bool) error
 	// Media operations.
-	ReadMedia(ctx context.Context, id string, rev int64) ([]byte, error)
+	ReadMedia(ctx context.Context, id string) ([]byte, error)
 	WriteMedia(ctx context.Context, id string, data []byte, edit PageEdit) error
 	DeleteMedia(ctx context.Context, id string, edit PageEdit) error
 	ListMedia(ctx context.Context, namespace string) ([]string, error)
-	MediaInfo(ctx context.Context, id string, rev int64) (MediaInfo, error)
+	MediaInfo(ctx context.Context, id string) (MediaInfo, error)
 	// Lock / Unlock manage data/locks/<id>.lock. Unlock is idempotent.
 	Lock(ctx context.Context, id PageID) (UnlockFunc, error)
 	// IsLocked / ForceUnlock support cross-request lock management

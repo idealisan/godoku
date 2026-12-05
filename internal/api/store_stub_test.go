@@ -188,6 +188,10 @@ func (m *memStore) MediaInfo(_ context.Context, id string) (wiki.MediaInfo, erro
 	return wiki.MediaInfo{ID: id}, nil
 }
 
+func (m *memStore) DeleteMedia(context.Context, string, wiki.PageEdit) error { return nil }
+func (m *memStore) IsLocked(context.Context, wiki.PageID) (bool, error) { return false, nil }
+func (m *memStore) ForceUnlock(context.Context, wiki.PageID) error { return nil }
+func (m *memStore) Search(context.Context, string) ([]wiki.SearchHit, error) { return nil, nil }
 func (m *memStore) Lock(_ context.Context, id wiki.PageID) (wiki.UnlockFunc, error) {
 	return func() error { return nil }, nil
 }
