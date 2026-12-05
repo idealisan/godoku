@@ -30,7 +30,16 @@ func TestGoldenFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, _ := New(DefaultConfig()).RenderText(string(input))
+			cfg := DefaultConfig()
+			// Feed the deterministic copy of the feed that PHP parsed when the
+			// golden fixtures were generated, so RSS rendering is reproducible
+			// without depending on the live external feed.
+			feed, ferr := os.ReadFile(filepath.Join("testdata", "rss_fixture.xml"))
+			if ferr != nil {
+				t.Fatal(ferr)
+			}
+			cfg.FeedFetch = func(string) ([]byte, error) { return feed, nil }
+			got, _ := New(cfg).RenderText(string(input))
 			if got != string(golden) {
 				t.Errorf("output differs from PHP golden fixture\n--- got ---\n%s\n--- want ---\n%s", got, golden)
 			}

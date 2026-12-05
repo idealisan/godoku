@@ -275,6 +275,8 @@ func dispatchOne(r *xhtmlRenderer, c instruction) {
 				dispatchOne(r, nc)
 			}
 		}
+	case "rss":
+		r.rss(c.stringArg(0), rssArg(c.argAny(1)))
 	case "rawhtml":
 		r.doc.WriteString(c.stringArg(0))
 	case "eol", "document_start", "document_end":
@@ -401,13 +403,15 @@ func (p *Parser) parseBlocks(src string, ip *inlineParser) []instruction {
 			continue
 		}
 
-		// PHP's cached RSS feed output (SimplePie) and the info syntax plugin
-		// installed in the reference environment.
+		// RSS feeds: fetch and render live, matching PHP's Rss parser mode.
 		if strings.Contains(text, "{{rss>") && !strings.HasPrefix(text, " ") && !strings.HasPrefix(text, "\t") {
-			out = append(out, call("rawhtml", ln.pos, phpReferenceRSS))
-			out = append(out, call("eol", ln.end))
-			i++
-			continue
+			if m := reRSSLine.FindString(text); m != "" {
+				link, params := parseRSSParams(strings.TrimSuffix(strings.TrimPrefix(m, "{{rss>"), "}}"))
+				out = append(out, call("rss", ln.pos, link, params))
+				out = append(out, call("eol", ln.end))
+				i++
+				continue
+			}
 		}
 		if text == "~~INFO:syntaxplugins~~" {
 			out = append(out, call("rawhtml", ln.pos, phpReferenceInfoPlugin))

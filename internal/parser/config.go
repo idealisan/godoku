@@ -51,6 +51,10 @@ type Config struct {
 	MediaExists func(string) bool
 	// FootnoteStart pins the first footnote ID (PHP static counter emulation).
 	FootnoteStart int
+	// FeedFetch overrides the live feed fetcher. It receives the feed URL and
+	// returns the raw feed bytes. Nil uses the default live HTTP fetch.
+	// Golden tests use this to feed deterministic local fixtures.
+	FeedFetch func(url string) ([]byte, error)
 	// TOPTocLevel/MaxTocLevel/TocMinHeads mirror the PHP TOC thresholds.
 	TOPTocLevel int
 	MaxTocLevel int
