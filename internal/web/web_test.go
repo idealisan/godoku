@@ -22,6 +22,7 @@ func (*testNotFoundError) Error() string { return "page not found" }
 type fakeStore struct {
 	pages map[string]string
 	mods  map[string]time.Time
+	media map[string][]byte
 }
 
 func (s *fakeStore) ReadPage(_ context.Context, id wiki.PageID, _ int64) (string, error) {
@@ -70,7 +71,13 @@ func (s *fakeStore) ListRevisions(context.Context, wiki.PageID) ([]wiki.Revision
 func (s *fakeStore) WriteMeta(context.Context, wiki.PageID, wiki.Metadata, bool) error {
 	return nil
 }
-func (s *fakeStore) ReadMedia(context.Context, string, int64) ([]byte, error) { return nil, nil }
+func (s *fakeStore) ReadMedia(_ context.Context, id string, _ int64) ([]byte, error) {
+	data, ok := s.media[id]
+	if !ok {
+		return nil, &testNotFoundError{}
+	}
+	return data, nil
+}
 func (s *fakeStore) WriteMedia(context.Context, string, []byte, wiki.PageEdit) error {
 	return nil
 }
@@ -382,7 +389,7 @@ func TestAssetServing(t *testing.T) {
 	}
 	for path, mime := range map[string]string{
 		"/lib/tpl/dokuwiki/images/logo.svg":    "image/svg+xml",
-		"/lib/tpl/dokuwiki/images/favicon.ico": "image/x-icon",
+		"/lib/tpl/dokuwiki/images/favicon.ico": "image/vnd.microsoft.icon",
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
@@ -435,8 +442,8 @@ func TestGeneratedEndpoints(t *testing.T) {
 		"/lib/exe/css.php?t=dokuwiki":      "text/css; charset=utf-8",
 		"/lib/exe/js.php?t=dokuwiki":       "application/javascript; charset=utf-8",
 		"/lib/exe/jquery.php":              "application/javascript; charset=utf-8",
-		"/lib/exe/manifest.php":            "application/json; charset=utf-8",
-		"/lib/exe/opensearch.php":          "text/xml; charset=utf-8",
+		"/lib/exe/manifest.php":            "application/manifest+json",
+		"/lib/exe/opensearch.php":          "application/opensearchdescription+xml; charset=utf-8",
 		"/lib/exe/taskrunner.php?id=x&123": "image/gif",
 	} {
 		rec := httptest.NewRecorder()

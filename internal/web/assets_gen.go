@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -780,28 +779,4 @@ func compressJS(s string) string {
 
 func isIdentByte(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c > 0x7f
-}
-
-// assetSeed returns PHP's tpl_metaheaders() cache seed: md5 of the update
-// version and the mtimes of the configuration/style.ini files. When explicit
-// seeds are configured they take precedence (used by tests).
-func (h *Handler) assetSeed(kind string) string {
-	if kind == "css" && h.cfg.TCSSeed != "" {
-		return h.cfg.TCSSeed
-	}
-	if kind == "js" && h.cfg.TJQuerySeed != "" {
-		return h.cfg.TJQuerySeed
-	}
-	sum := md5.Sum([]byte("godoku-update-version"))
-	return hex.EncodeToString(sum[:])
-}
-
-func assetTseedLegacy(kind string) string {
-	sum := md5.Sum([]byte(kind))
-	return hex.EncodeToString(sum[:])
-}
-
-func parseAssetRevLegacy(s string) int64 {
-	n, _ := strconv.ParseInt(s, 10, 64)
-	return n
 }

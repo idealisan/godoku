@@ -2,17 +2,17 @@ package web
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
@@ -28,9 +28,9 @@ func (h *Handler) renderEditAction(w http.ResponseWriter, r *http.Request, act, 
 	var body strings.Builder
 	switch act {
 	case "source":
-		body.WriteString(h.sourceBody(id, text))
+		body.WriteString(h.sourceBody(r, id, text))
 	case "edit", "preview":
-		body.WriteString(h.editBody(id, text, modTime, found, r.URL.Query()))
+		body.WriteString(h.editBody(r, id, text, modTime, found, r.URL.Query()))
 	case "save":
 		h.saveAction(w, r, id, text)
 		return
@@ -38,11 +38,11 @@ func (h *Handler) renderEditAction(w http.ResponseWriter, r *http.Request, act, 
 		h.redirect(w, r, id)
 		return
 	case "draft":
-		body.WriteString(h.editBody(id, text, modTime, found, r.URL.Query()))
+		body.WriteString(h.editBody(r, id, text, modTime, found, r.URL.Query()))
 	case "recover":
-		body.WriteString(h.recoverBody(id, text))
+		body.WriteString(h.recoverBody(r, id, text))
 	case "revert":
-		body.WriteString(h.revertBody(id, text, modTime, r.URL.Query()))
+		body.WriteString(h.revertBody(r, id, text, modTime, r.URL.Query()))
 	case "conflict":
 		body.WriteString(`<p>The page has been changed by someone else in the meantime.</p>`)
 	case "locked":
@@ -53,7 +53,7 @@ func (h *Handler) renderEditAction(w http.ResponseWriter, r *http.Request, act, 
 	h.renderWithBody(w, r, id, act, body.String())
 }
 
-func (h *Handler) editBody(id, text string, mod time.Time, found bool, q url.Values) string {
+func (h *Handler) editBody(r *http.Request, id, text string, mod time.Time, found bool, q url.Values) string {
 	target := q.Get("target")
 	if target == "" {
 		target = "section"
@@ -68,47 +68,112 @@ func (h *Handler) editBody(id, text string, mod time.Time, found bool, q url.Val
 	}
 	sum := md5Seed(text)
 	var b strings.Builder
-	b.WriteString(`<div class="editBox" role="application"><div class="toolbar group"><div id="tool__bar" class="tool__bar"><a href="` + h.basePath() + `lib/exe/mediamanager.php?ns=` + wlEncode(getNS(id)) + `" target="_blank">Media Files</a></div></div><div id="draft__status" class="draft__status"></div><form id="dw__editform" action="` + h.wl(id, "edit", "&amp;") + `" method="post" accept-charset="utf-8" class="doku_form"><input type="hidden" name="sectok" value="" /><input type="hidden" name="id" value="` + hsc(id) + `" /><input type="hidden" name="rev" value="` + hsc(rev) + `" /><input type="hidden" name="date" value="` + date + `" /><input type="hidden" name="prefix" value="." /><input type="hidden" name="suffix" value="" /><input type="hidden" name="changecheck" value="` + sum + `" /><input type="hidden" name="target" value="` + hsc(target) + `" /><textarea name="wikitext" type="textarea" dir="auto" cols="80" rows="10" id="wiki__text" class="edit">`)
+	b.WriteString(`<div class="editBox" role="application"><div class="toolbar group"><div id="tool__bar" class="tool__bar"><a href="` + h.basePath() + `lib/exe/mediamanager.php?ns=` + wlEncode(getNS(id)) + `" target="_blank">Media Files</a></div></div><div id="draft__status" class="draft__status"></div><form id="dw__editform" action="` + h.wl(id, "edit", "&amp;") + `" method="post" accept-charset="utf-8" class="doku_form"><input type="hidden" name="sectok" value="` + hsc(h.securityToken(r)) + `" /><input type="hidden" name="id" value="` + hsc(id) + `" /><input type="hidden" name="rev" value="` + hsc(rev) + `" /><input type="hidden" name="date" value="` + date + `" /><input type="hidden" name="prefix" value="." /><input type="hidden" name="suffix" value="" /><input type="hidden" name="changecheck" value="` + sum + `" /><input type="hidden" name="target" value="` + hsc(target) + `" /><textarea name="wikitext" type="textarea" dir="auto" cols="80" rows="10" id="wiki__text" class="edit">`)
 	b.WriteString(hsc(text))
 	b.WriteString(`</textarea><div class="editBar"><div class="editButtons"><button type="submit" name="do[save]" value="1" title="Save [s]" accesskey="s" class="button">Save</button><button type="submit" name="do[preview]" value="1" title="Preview [p]" accesskey="p" class="button">Preview</button></div><label class="summary"><span>Edit summary:</span> <input type="text" class="edit" name="summary" maxlength="255" value="" /></label><label class="simple"><input type="checkbox" name="minor" value="1" /> This is a minor edit</label></div></form></div>`)
 	return b.String()
 }
 
-func (h *Handler) sourceBody(id, text string) string {
+func (h *Handler) sourceBody(r *http.Request, id, text string) string {
 	var b strings.Builder
 	b.WriteString("<p>This page is read only. You can view the source, but not change it. Ask your administrator if you think this is wrong.</p>")
-	b.WriteString(`<div class="editBox" role="application"><div class="toolbar group"><div id="tool__bar" class="tool__bar"></div></div><div id="draft__status" class="draft__status"></div><form id="dw__editform" action="` + h.wl(id, "source", "&amp;") + `" method="post" accept-charset="utf-8" class="doku_form"><input type="hidden" name="sectok" value="" /><input type="hidden" name="id" value="` + hsc(id) + `" /><input type="hidden" name="rev" value="0" /><input type="hidden" name="date" value="0" /><input type="hidden" name="prefix" value="." /><input type="hidden" name="suffix" value="" /><input type="hidden" name="changecheck" value="` + md5Seed(text) + `" /><input type="hidden" name="target" value="section" /><textarea name="wikitext" type="textarea" dir="auto" readonly="readonly" cols="80" rows="10" id="wiki__text" class="edit">`)
+	b.WriteString(`<div class="editBox" role="application"><div class="toolbar group"><div id="tool__bar" class="tool__bar"></div></div><div id="draft__status" class="draft__status"></div><form id="dw__editform" action="` + h.wl(id, "source", "&amp;") + `" method="post" accept-charset="utf-8" class="doku_form"><input type="hidden" name="sectok" value="` + hsc(h.securityToken(r)) + `" /><input type="hidden" name="id" value="` + hsc(id) + `" /><input type="hidden" name="rev" value="0" /><input type="hidden" name="date" value="0" /><input type="hidden" name="prefix" value="." /><input type="hidden" name="suffix" value="" /><input type="hidden" name="changecheck" value="` + md5Seed(text) + `" /><input type="hidden" name="target" value="section" /><textarea name="wikitext" type="textarea" dir="auto" readonly="readonly" cols="80" rows="10" id="wiki__text" class="edit">`)
 	b.WriteString(hsc(text))
 	b.WriteString("</textarea></form></div>")
 	return b.String()
 }
 
-func (h *Handler) recoverBody(id, text string) string {
-	return msgArea("info", "Draft recovered.") + h.editBody(id, text, time.Time{}, false, nil)
+func (h *Handler) recoverBody(r *http.Request, id, text string) string {
+	return msgArea("info", "Draft recovered.") + h.editBody(r, id, text, time.Time{}, false, nil)
 }
 
-func (h *Handler) revertBody(id, text string, mod time.Time, q url.Values) string {
+func (h *Handler) revertBody(r *http.Request, id, text string, mod time.Time, q url.Values) string {
 	rev := q.Get("rev")
-	return msgArea("info", "Reverted to revision "+rev+".") + h.editBody(id, text, mod, true, q)
+	return msgArea("info", "Reverted to revision "+rev+".") + h.editBody(r, id, text, mod, true, q)
 }
 
+// securityToken mirrors PHP's getSecurityToken(): hmac-sha256 of
+// session id + user with the site secret. Anonymous users have no token,
+// matching PHP's empty sectok for visitors without a session.
+func (h *Handler) securityToken(r *http.Request) string {
+	p := h.requestPrincipal(r)
+	if p.User == "" {
+		return ""
+	}
+	session := ""
+	if a, ok := h.cfg.Auth.(interface{ SessionID(context.Context) string }); ok {
+		session = a.SessionID(r.Context())
+	}
+	if session == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(h.cfg.MediaSalt))
+	_, _ = mac.Write([]byte(session + p.User))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// saveAction implements PHP's Save action checks: CSRF token, edit
+// conflicts (changecheck/date/rev), ACL and a store lock for the write.
 func (h *Handler) saveAction(w http.ResponseWriter, r *http.Request, id, oldText string) {
+	ctx := r.Context()
 	if err := r.ParseForm(); err != nil {
 		h.handlerError(w, r, err)
 		return
+	}
+	p := h.requestPrincipal(r)
+	if token := h.securityToken(r); token != "" && r.Form.Get("sectok") != token {
+		h.renderWithBody(w, r, id, "save", msgArea("error", "Security Token did not match. Possible CSRF attack."))
+		return
+	}
+	need := 2 // AUTH_EDIT for an existing page
+	if oldText == "" {
+		need = 4 // AUTH_CREATE for a new page
+	}
+	if h.cfg.Auth != nil && h.cfg.Auth.CheckAccess(ctx, wiki.PageID(id), p) < need {
+		h.denied(w, r, id, "Sorry, you don't have permission to access this page.")
+		return
+	}
+	check := r.Form.Get("changecheck")
+	if check == "" {
+		check = md5Seed(oldText)
+	}
+	if check != md5Seed(oldText) {
+		h.renderWithBody(w, r, id, "conflict", msgArea("error", "The page has been changed by someone else in the meantime."))
+		return
+	}
+	if rev, err := strconv.ParseInt(r.Form.Get("rev"), 10, 64); err == nil && rev > 0 {
+		info, err := h.cfg.Store.PageInfo(ctx, wiki.PageID(id))
+		if err != nil || info.ModTime != rev {
+			h.renderWithBody(w, r, id, "conflict", msgArea("error", "The page has been changed by someone else in the meantime."))
+			return
+		}
+	}
+	date, _ := strconv.ParseInt(r.Form.Get("date"), 10, 64)
+	if date > 0 {
+		info, err := h.cfg.Store.PageInfo(ctx, wiki.PageID(id))
+		if err != nil || info.ModTime > date {
+			h.renderWithBody(w, r, id, "conflict", msgArea("error", "The page has been changed by someone else in the meantime."))
+			return
+		}
 	}
 	text := r.Form.Get("wikitext")
 	if text == "" {
 		h.renderWithBody(w, r, id, "save", msgArea("error", "No text given."))
 		return
 	}
+	unlock, err := h.cfg.Store.Lock(ctx, wiki.PageID(id))
+	if err != nil {
+		h.renderWithBody(w, r, id, "locked", msgArea("error", "The page is currently locked by another user."))
+		return
+	}
+	defer func() { _ = unlock() }()
 	edit := wiki.PageEdit{
-		User:     r.Form.Get("author"),
+		User:     p.User,
 		Summary:  r.Form.Get("summary"),
 		Minor:    r.Form.Get("minor") == "1",
 		IsCreate: oldText == "",
 	}
-	if err := h.cfg.Store.WritePage(context.Background(), wiki.PageID(id), text, edit); err != nil {
+	if err := h.cfg.Store.WritePage(ctx, wiki.PageID(id), text, edit); err != nil {
 		h.handlerError(w, r, err)
 		return
 	}
@@ -334,23 +399,4 @@ func (h *Handler) renderSearch(w http.ResponseWriter, r *http.Request, id string
 		}
 	}
 	h.renderWithBody(w, r, id, "search", b.String())
-}
-
-// resolveMediaPath resolves a media id to an on-disk path under data/media,
-// rejecting traversal outside the media root.
-func (h *Handler) resolveMediaPath(id string) (string, error) {
-	clean := storage.CleanIDWithConfig(id, h.cfg.IDConfig)
-	clean = strings.ReplaceAll(clean, ":", string(filepath.Separator))
-	root, err := filepath.Abs(filepath.Join(os.Getenv("GODOKU_DATA"), "media"))
-	if err != nil {
-		return "", err
-	}
-	full, err := filepath.Abs(filepath.Join(root, filepath.FromSlash(clean)))
-	if err != nil {
-		return "", err
-	}
-	if full != root && !strings.HasPrefix(full, root+string(filepath.Separator)) {
-		return "", fmt.Errorf("media path escapes root")
-	}
-	return full, nil
 }

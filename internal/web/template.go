@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 // templateModel carries the data needed to render the default dokuwiki
@@ -30,6 +32,9 @@ type templateModel struct {
 	now         time.Time
 	cssSeed     string
 	jqSeed      string
+	loggedIn    bool
+	principal   wiki.Principal
+	rev         string // request revision ($REV); canonical is omitted when set
 	messages    []templateMsg
 }
 
@@ -78,7 +83,9 @@ func (h *Handler) render(model templateModel) []byte {
 	fmt.Fprintf(&b, "<link rel=\"edit\" title=\"Edit this page\" href=\"%s\"/>\n", wl(model.pageID, "edit"))
 	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/html\" title=\"Plain HTML\" href=\"%sdoku.php?do=export_xhtml&amp;id=%s\"/>\n", base, q(model.pageID))
 	fmt.Fprintf(&b, "<link rel=\"alternate\" type=\"text/plain\" title=\"Wiki Markup\" href=\"%sdoku.php?do=export_raw&amp;id=%s\"/>\n", base, q(model.pageID))
-	if act == "show" && model.exists {
+	// PHP emits canonical in the same block as the robots rules:
+	// ($ACT=='show'||$ACT=='export_xhtml') && !$REV && $INFO['exists'].
+	if (act == "show" || act == "export_xhtml") && model.rev == "" && model.exists {
 		canonical := h.baseURL + "doku.php?id=" + wlEncode(model.pageID)
 		if model.pageID == model.cfg.StartPage {
 			canonical = model.siteURL
@@ -108,6 +115,9 @@ func (h *Handler) render(model templateModel) []byte {
 	// (six space-separated slots: loggedIn, notFound, home) followed by
 	// the two sidebar slots added by the default template.
 	loggedIn := ""
+	if model.loggedIn {
+		loggedIn = "loggedIn"
+	}
 	notFound := ""
 	home := ""
 	if !model.exists {
@@ -140,7 +150,26 @@ func (h *Handler) render(model templateModel) []byte {
 		fmt.Fprintf(&b, "        <p class=\"claim\">%s</p>\n", q(model.cfg.Tagline))
 	}
 
-	b.WriteString("\n    <div class=\"tools group\">\n        <!-- USER TOOLS -->\n        \n        <!-- SITE TOOLS -->\n        <div id=\"dokuwiki__sitetools\">\n            <h3 class=\"a11y\">Site Tools</h3>\n")
+	b.WriteString("\n    <div class=\"tools group\">\n        <!-- USER TOOLS -->\n")
+	if model.cfg.UseACL || model.loggedIn {
+		// PHP's tpl_usertools(): user info plus the UserMenu items. The
+		// anonymous menu contains Log In; authenticated users also get
+		// Profile and Log Out.
+		b.WriteString("            <div id=\"dokuwiki__usertools\">\n                <h3 class=\"a11y\">User Tools</h3>\n                <ul>\n")
+		if model.loggedIn && model.principal.User != "" {
+			fmt.Fprintf(&b, "                    <li class=\"user\"><bdi>Logged in as <bdi>%s</bdi></bdi></li>\n", q(model.principal.User))
+		}
+		if model.loggedIn {
+			fmt.Fprintf(&b, "                    <li class=\"action profile\"><a href=\"%s\" title=\"User Profile [p]\" rel=\"nofollow\" accesskey=\"p\"><span>Profile</span></a></li>\n", wl(model.pageID, "profile"))
+			fmt.Fprintf(&b, "                    <li class=\"action logout\"><a href=\"%s\" title=\"Log Out\" rel=\"nofollow\"><span>Log Out</span></a></li>\n", wl(model.pageID, "logout"))
+		} else {
+			fmt.Fprintf(&b, "                    <li class=\"action login\"><a href=\"%s\" title=\"Log In\" rel=\"nofollow\"><span>Log In</span></a></li>\n", wl(model.pageID, "login"))
+		}
+		b.WriteString("                </ul>\n            </div>\n")
+	} else {
+		b.WriteString("        \n")
+	}
+	b.WriteString("        <!-- SITE TOOLS -->\n        <div id=\"dokuwiki__sitetools\">\n            <h3 class=\"a11y\">Site Tools</h3>\n")
 	// tpl_searchform()
 	fmt.Fprintf(&b, "            <form action=\"%s\" method=\"get\" role=\"search\" class=\"search doku_form\" id=\"dw__search\" accept-charset=\"utf-8\"><input type=\"hidden\" name=\"do\" value=\"search\" /><input type=\"hidden\" name=\"id\" value=\"%s\" /><div class=\"no\"><input name=\"q\" type=\"text\" class=\"edit\" title=\"[F]\" accesskey=\"f\" placeholder=\"Search\" autocomplete=\"on\" id=\"qsearch__in\" value=\"\" /><button value=\"1\" type=\"submit\" title=\"Search\">Search</button><div id=\"qsearch__out\" class=\"ajax_qsearch JSpopup\"></div></div></form>", wl(model.cfg.StartPage, ""), q(model.pageID))
 	b.WriteString("            <div class=\"mobileTools\">\n")
@@ -156,7 +185,7 @@ func (h *Handler) render(model templateModel) []byte {
 	// PHP Menu\Item\Index: nofollow is omitted on the start page when no
 	// sitemap.xml is generated ($conf['sitemap'] = 0 by default).
 	indexRel := ` rel="nofollow"`
-	if model.isHome {
+	if model.isHome && model.cfg.Sitemap == 0 {
 		indexRel = ""
 	}
 	fmt.Fprintf(&b, "<li class=\"action index\"><a href=\"%s\" title=\"Sitemap [x]\"%s accesskey=\"x\">Sitemap</a></li>            </ul>\n", wl(model.pageID, "index"), indexRel)

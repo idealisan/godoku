@@ -1,19 +1,18 @@
 package web
 
 import (
+	"context"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os/exec"
 	"strings"
 
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
-// userInfoLookup is implemented by auth.Auth. It keeps the web layer free
-// of a compile-time dependency on the concrete auth package.
-type userInfoLookup interface {
-	UserInfo(user string) (name, email string, groups []string, ok bool)
+// userNamesListing is implemented by auth backends that can enumerate users.
+// The principal itself comes from wiki.Auth.UserInfo.
+type userNamesListing interface {
 	UserNames() []string
 }
 
@@ -51,6 +50,48 @@ func (h *Handler) renderUserAction(w http.ResponseWriter, r *http.Request, act, 
 
 func (h *Handler) auth() wiki.Auth { return h.cfg.Auth }
 
+// login delegates credential verification and cookie creation to the auth
+// backend. Older auth implementations only offer Login (which writes no
+// cookie), so in that case the principal is restored explicitly from the
+// request; no hand-crafted DokuWiki cookie is ever emitted here.
+func (h *Handler) login(r *http.Request, user, pass string) (bool, *http.Request, error) {
+	a := h.auth()
+	if a == nil {
+		return false, r, nil
+	}
+	return h.loginWith(a, r, user, pass)
+}
+
+func (h *Handler) loginWith(a wiki.Auth, r *http.Request, user, pass string) (bool, *http.Request, error) {
+	// Prefer the HTTP-aware entry point: it attaches the ResponseWriter so
+	// the auth backend can emit the real encrypted DokuWiki cookie.
+	type loginHTTP interface {
+		LoginContextHTTP(context.Context, http.ResponseWriter, *http.Request, string, string) (context.Context, bool, error)
+	}
+	if h.responseWriter != nil {
+		if lc, ok := a.(loginHTTP); ok {
+			ctx, ok, err := lc.LoginContextHTTP(r.Context(), h.responseWriter, r, user, pass)
+			if ok && err == nil {
+				r = r.WithContext(ctx)
+			}
+			return ok, r, err
+		}
+	}
+	if lc, ok := a.(interface {
+		LoginContext(context.Context, string, string) (context.Context, bool, error)
+	}); ok {
+		ctx, ok, err := lc.LoginContext(r.Context(), user, pass)
+		if ok && err == nil {
+			r = r.WithContext(ctx)
+		}
+		return ok, r, err
+	}
+	// Fallback for auth implementations without LoginContext: Login stores
+	// the session/cookie; RestorePrincipalFromRequest verifies it.
+	ok, err := a.Login(r.Context(), user, pass)
+	return ok, r, err
+}
+
 func (h *Handler) principal(r *http.Request) wiki.Principal {
 	if h.auth() == nil {
 		return wiki.Principal{}
@@ -75,16 +116,13 @@ func (h *Handler) loginAction(w http.ResponseWriter, r *http.Request, id string,
 	user := strings.TrimSpace(r.Form.Get("u"))
 	pass := r.Form.Get("p")
 	if r.Method == http.MethodPost && user != "" && pass != "" {
-		ok, err := h.auth().Login(r.Context(), user, pass)
+		ok, next, err := h.login(r, user, pass)
 		if err != nil {
 			h.handlerError(w, r, err)
 			return
 		}
 		if ok {
-			http.SetCookie(w, &http.Cookie{
-				Name: "DokuWiki", Value: url.QueryEscape(user), Path: "/",
-				HttpOnly: true, SameSite: http.SameSiteLaxMode,
-			})
+			r = next
 			b.WriteString(msgArea("info", "You are now logged in as "+user+"."))
 			h.renderWithBody(w, r, id, "show", b.String())
 			return
@@ -106,7 +144,6 @@ func (h *Handler) logoutAction(w http.ResponseWriter, r *http.Request, id string
 			return
 		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: "DokuWiki", Value: "", Path: "/", MaxAge: -1})
 	b.WriteString(`<p>You are now logged out.</p>`)
 }
 
@@ -147,7 +184,7 @@ func (h *Handler) resendpwdAction(w http.ResponseWriter, r *http.Request, id str
 	if err := r.ParseForm(); err == nil && r.Method == http.MethodPost && r.Form.Get("save") != "" {
 		login := strings.TrimSpace(r.Form.Get("login"))
 		user := login
-		if found, ok := h.userByEmail(login); ok {
+		if found, ok := h.userByEmail(r.Context(), login); ok {
 			user = found
 		}
 		switch {
@@ -163,14 +200,21 @@ func (h *Handler) resendpwdAction(w http.ResponseWriter, r *http.Request, id str
 	h.renderWithBody(w, r, id, "resendpwd", b.String())
 }
 
-func (h *Handler) userByEmail(email string) (string, bool) {
-	lookup, ok := h.auth().(userInfoLookup)
+func (h *Handler) userInfo(ctx context.Context, user string) wiki.Principal {
+	if h.auth() == nil {
+		return wiki.Principal{}
+	}
+	p, _ := h.auth().UserInfo(ctx, user)
+	return p
+}
+
+func (h *Handler) userByEmail(ctx context.Context, email string) (string, bool) {
+	lookup, ok := h.auth().(userNamesListing)
 	if !ok {
 		return "", false
 	}
 	for _, name := range lookup.UserNames() {
-		_, mail, _, found := lookup.UserInfo(name)
-		if found && mail == email {
+		if p, found := h.auth().UserInfo(ctx, name); found && p.Mail == email {
 			return name, true
 		}
 	}
@@ -183,10 +227,8 @@ func (h *Handler) profileAction(w http.ResponseWriter, r *http.Request, id strin
 		h.denied(w, r, id, "Sorry, you don't have permission to access this page.")
 		return
 	}
-	name, email := "", ""
-	if lookup, ok := h.auth().(userInfoLookup); ok {
-		name, email, _, _ = lookup.UserInfo(p.User)
-	}
+	info := h.userInfo(r.Context(), p.User)
+	name, email := info.Name, info.Mail
 	b.WriteString(`<form id="dw__profile" method="post" action="` + h.wl(id, "profile", "&amp;") + `" accept-charset="utf-8"><fieldset><legend>User Profile</legend><label class="block"><span>Full name</span><input name="fullname" type="text" class="edit" value="` + hsc(name) + `" /></label><label class="block"><span>Email</span><input name="email" type="text" class="edit" value="` + hsc(email) + `" /></label><button type="submit" name="save" value="1">Save</button></fieldset></form>`)
 	h.renderWithBody(w, r, id, "profile", b.String())
 }
@@ -205,14 +247,10 @@ func (h *Handler) profileDeleteAction(w http.ResponseWriter, r *http.Request, id
 			if err != nil || len(deleted) == 0 {
 				b.WriteString(msgArea("error", "Sorry, your account could not be deleted."))
 			} else {
-				mail := ""
-				if lookup, ok := h.auth().(userInfoLookup); ok {
-					_, mail, _, _ = lookup.UserInfo(p.User)
-				}
+				mail := h.userInfo(r.Context(), p.User).Mail
 				if err := h.sendMail(r, mail, "Your account was deleted", "User "+p.User+" was deleted."); err != nil {
 					b.WriteString(msgArea("error", err.Error()))
 				}
-				http.SetCookie(w, &http.Cookie{Name: "DokuWiki", Value: "", Path: "/", MaxAge: -1})
 				b.WriteString(msgArea("info", "Your user account has been deleted."))
 				h.renderWithBody(w, r, id, "show", b.String())
 				return
@@ -261,13 +299,12 @@ func (h *Handler) sendMail(r *http.Request, to, subject, body string) error {
 }
 
 func (h *Handler) sendPasswordMail(r *http.Request, user string) error {
-	lookup, ok := h.auth().(userInfoLookup)
-	if !ok {
+	if h.auth() == nil {
 		return fmt.Errorf("Unable to send mail: user database unavailable.")
 	}
-	_, mail, _, found := lookup.UserInfo(user)
-	if !found || mail == "" {
+	p, found := h.auth().UserInfo(r.Context(), user)
+	if !found || p.Mail == "" {
 		return fmt.Errorf("No mail address known for this user.")
 	}
-	return h.sendMail(r, mail, "Your new DokuWiki password", "A new password was requested for "+user+".")
+	return h.sendMail(r, p.Mail, "Your new DokuWiki password", "A new password was requested for "+user+".")
 }
