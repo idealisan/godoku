@@ -8,7 +8,27 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+// goldenMtimes maps fixture-relative paths to the mtimes used when the PHP
+// golden values were captured. Git does not preserve mtimes, so they are
+// restored explicitly to keep revision/mtime results deterministic.
+var goldenMtimes = loadGoldenMtimes()
+
+func loadGoldenMtimes() map[string]int64 {
+	_, thisFile, _, _ := runtime.Caller(0)
+	path := filepath.Join(filepath.Dir(thisFile), "testdata", "goldendata_mtimes.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var m map[string]int64
+	if json.Unmarshal(data, &m) != nil {
+		return nil
+	}
+	return m
+}
 
 // phpGoldenVersion extracts the PHP getVersion() value from a golden case
 // list so tests stay valid when the reference checkout advances.
@@ -65,7 +85,14 @@ func tempGoldenData(t *testing.T) string {
 		if err := os.WriteFile(target, data, info.Mode().Perm()); err != nil {
 			return err
 		}
-		return os.Chtimes(target, info.ModTime(), info.ModTime())
+		mt := info.ModTime()
+		// Git does not preserve file mtimes. The committed golden values were
+		// captured with specific fixture mtimes, so restore them from the
+		// manifest to keep revision/mtime results deterministic on any checkout.
+		if fixed, ok := goldenMtimes[filepath.ToSlash(rel)]; ok {
+			mt = time.Unix(fixed, 0)
+		}
+		return os.Chtimes(target, mt, mt)
 	})
 	if err != nil {
 		t.Fatal(err)
