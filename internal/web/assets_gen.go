@@ -921,18 +921,21 @@ func compressJS(s string) string {
 			continue
 		}
 		if c == ' ' {
-			// Collapse repeated spaces. JSStrip keeps a single space only
-			// when it separates two identifier/keyword-like tokens; spaces
-			// before punctuation (e.g. "function (" -> "function(") are
-			// removed.
-			var next byte
-			for k := i + 1; k < len(s); k++ {
-				if s[k] != ' ' && s[k] != '\n' && s[k] != '\t' && s[k] != '\r' {
-					next = s[k]
-					break
-				}
+			// Match JSStrip's whitespace handling exactly. Whitespace is
+			// deleted when the previous output char or the immediately
+			// following input char is in its CHARS set. A '.' is not a
+			// CHARS byte, so a space before a chained ".method()" survives
+			// (e.g. "$outObj .html(...)"). Consecutive whitespace collapses
+			// because the next char is then another space (which is CHARS).
+			next := byte(0)
+			if i+1 < len(s) {
+				next = s[i+1]
 			}
-			if sPrev != 0 && isIdentByte(sPrev) && next != 0 && isIdentByte(next) {
+			keep := false
+			if next != 0 && !isJSStripChar(next) && sPrev != 0 && !isJSStripChar(sPrev) {
+				keep = true
+			}
+			if keep {
 				b.WriteByte(' ')
 			}
 			continue
@@ -943,6 +946,12 @@ func compressJS(s string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+// isJSStripChar reports whether c is in JSStrip's CHARS set. Spaces next to
+// such a character are always removed by the minifier.
+func isJSStripChar(c byte) bool {
+	return strings.IndexByte("^&|!+\\-*/%=\\?:;,{}()<>% \t\n\r'\"`[]~^", c) >= 0
 }
 
 func isIdentByte(c byte) bool {
