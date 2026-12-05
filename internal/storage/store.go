@@ -444,19 +444,21 @@ func (s *Store) WriteMeta(ctx context.Context, id wiki.PageID, m wiki.Metadata, 
 	return WriteMetaFile(path, fromWikiMetadata(m), merge)
 }
 
-// ReadMedia returns the raw bytes of a media file.
-func (s *Store) ReadMedia(ctx context.Context, id string) ([]byte, error) {
+// ReadMedia returns the raw bytes of a media file. When rev is non-zero the
+// file is read from data/media_attic/<ns>/<name>.<rev>.<ext>, matching
+// mediaFN($id, $rev) in inc/pageutils.php.
+func (s *Store) ReadMedia(ctx context.Context, id string, rev int64) ([]byte, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	path, err := s.mediaPath(wiki.PageID(id))
+	path, err := s.mediaPathAtRev(wiki.PageID(id), rev)
 	if err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("read media %s: %w", id, errNotFound)
+			return nil, fmt.Errorf("read media %s rev %d: %w", id, rev, errNotFound)
 		}
 		return nil, &PathError{Op: "read", Path: path, Err: err}
 	}
@@ -581,13 +583,14 @@ func (s *Store) ListMedia(ctx context.Context, namespace string) ([]string, erro
 	return ids, nil
 }
 
-// MediaInfo describes a media file (existence, mtime, size, MIME type).
-func (s *Store) MediaInfo(ctx context.Context, id string) (wiki.MediaInfo, error) {
+// MediaInfo describes a media file (existence, mtime, size, MIME type). When
+// rev is non-zero the revision in data/media_attic is described instead.
+func (s *Store) MediaInfo(ctx context.Context, id string, rev int64) (wiki.MediaInfo, error) {
 	if err := checkCtx(ctx); err != nil {
 		return wiki.MediaInfo{}, err
 	}
 	info := wiki.MediaInfo{ID: CleanIDWithConfig(id, s.cfg), Mime: "application/octet-stream"}
-	path, err := s.mediaPath(wiki.PageID(id))
+	path, err := s.mediaPathAtRev(wiki.PageID(id), rev)
 	if err != nil {
 		return info, err
 	}
@@ -602,6 +605,73 @@ func (s *Store) MediaInfo(ctx context.Context, id string) (wiki.MediaInfo, error
 	info.Mime = mimeType(info.ID)
 	info.IsImage = strings.HasPrefix(info.Mime, "image/")
 	return info, nil
+}
+
+// DeleteMedia removes a media file, mirroring media_delete() in inc/media.php:
+// archive the current revision in media_attic, remove the file, write a media
+// changelog entry and delete the associated media meta files.
+func (s *Store) DeleteMedia(ctx context.Context, id string, edit wiki.PageEdit) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	cleaned := CleanIDWithConfig(id, s.cfg)
+	if cleaned == "" {
+		return errEmptyID
+	}
+	path, err := s.mediaPath(wiki.PageID(cleaned))
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("delete media %s: %w", id, errNotFound)
+		}
+		return &PathError{Op: "stat", Path: path, Err: err}
+	}
+	oldSize := info.Size()
+	oldRev := info.ModTime().Unix()
+
+	timestamp := edit.Timestamp
+	if timestamp == 0 {
+		timestamp = time.Now().Unix()
+	}
+	if timestamp <= oldRev {
+		timestamp = oldRev + 1
+	}
+
+	// media_delete() archives the current file before unlinking it.
+	if err := s.writeMediaAttic(wiki.PageID(cleaned), oldRev, path); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return &PathError{Op: "remove", Path: path, Err: err}
+	}
+
+	// Delete media metadata files: <id>.meta and <id>.changes in media_meta.
+	metaBase, err := s.mediaMetaPath(wiki.PageID(cleaned))
+	if err != nil {
+		return err
+	}
+	for _, ext := range []string{".meta", ".changes"} {
+		if err := os.Remove(metaBase + ext); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return &PathError{Op: "remove", Path: metaBase + ext, Err: err}
+		}
+	}
+
+	ip := edit.Target
+	if ip == "" {
+		ip = "127.0.0.1"
+	}
+	summary := edit.Summary
+	if summary == "" {
+		summary = "deleted"
+	}
+	entry := ChangesEntry{
+		Date: timestamp, IP: ip, Type: "D", ID: cleaned,
+		User: edit.User, Summary: summary, SizeChange: -oldSize,
+	}
+	return s.appendMediaChangelog(entry)
 }
 
 // Lock creates data/locks/<md5(id)>.lock and returns an idempotent unlocker.
@@ -630,6 +700,47 @@ func (s *Store) Lock(ctx context.Context, id wiki.PageID) (wiki.UnlockFunc, erro
 	}, nil
 }
 
+// IsLocked reports whether a lock file exists for id. PHP's checklock() also
+// removes stale lock files (older than conf['locktime'], 15 minutes by
+// default); we mirror that behaviour with a 15-minute expiry.
+func (s *Store) IsLocked(ctx context.Context, id wiki.PageID) (bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return false, err
+	}
+	path, err := LockPathWithConfig(s.dataDir, PageID(id), s.cfg)
+	if err != nil {
+		return false, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, &PathError{Op: "stat", Path: path, Err: err}
+	}
+	if time.Since(info.ModTime()) > 15*time.Minute {
+		if err := ReleaseLock(path); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+// ForceUnlock removes a lock file regardless of who acquired it, mirroring
+// PHP's unlock() from a different request without requiring the unlock
+// function returned by Lock(). It is idempotent.
+func (s *Store) ForceUnlock(ctx context.Context, id wiki.PageID) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	path, err := LockPathWithConfig(s.dataDir, PageID(id), s.cfg)
+	if err != nil {
+		return err
+	}
+	return ReleaseLock(path)
+}
+
 // --- helpers -----------------------------------------------------------------
 
 func (s *Store) atticPath(id wiki.PageID, rev int64) (string, error) {
@@ -644,6 +755,47 @@ func (s *Store) mediaPath(id wiki.PageID) (string, error) {
 		return "", err
 	}
 	return filepath.Join(s.dataDir, "media", filepath.FromSlash(encoded)), nil
+}
+
+// mediaPathAtRev mirrors mediaFN($id, $rev): for a revision, the filename is
+// <name>.<rev>.<ext> under data/media_attic, where <ext> comes from PHP's
+// mimetype() lookup (the extension of the media ID).
+func (s *Store) mediaPathAtRev(id wiki.PageID, rev int64) (string, error) {
+	if rev == 0 {
+		return s.mediaPath(id)
+	}
+	clean := CleanIDWithConfig(string(id), s.cfg)
+	ext := mediaExtension(clean)
+	base := strings.TrimSuffix(clean, "."+ext)
+	rel := strings.ReplaceAll(base, ":", "/")
+	encoded, err := encodeFNSegment(rel, s.cfg.fnEncode())
+	if err != nil {
+		return "", err
+	}
+	name := encoded + "." + strconv.FormatInt(rev, 10) + "." + ext
+	return filepath.Join(s.dataDir, "media_attic", filepath.FromSlash(name)), nil
+}
+
+// mediaMetaPath returns the base path (without extension) of a media file's
+// metadata in data/media_meta/<ns>/<name>.
+func (s *Store) mediaMetaPath(id wiki.PageID) (string, error) {
+	clean := CleanIDWithConfig(string(id), s.cfg)
+	rel := strings.ReplaceAll(clean, ":", "/")
+	encoded, err := encodeFNSegment(rel, s.cfg.fnEncode())
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dataDir, "media_meta", filepath.FromSlash(encoded)), nil
+}
+
+// mediaExtension returns the file extension PHP's mimetype() uses: the
+// lowercased literal extension from the ID (mime.conf maps it to a MIME type).
+func mediaExtension(id string) string {
+	dot := strings.LastIndexByte(id, '.')
+	if dot < 0 {
+		return ""
+	}
+	return strings.ToLower(id[dot+1:])
 }
 
 func (s *Store) metaPath(id wiki.PageID, ext string) (string, error) {

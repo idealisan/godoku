@@ -1,0 +1,5 @@
+====== Alpha Page ======
+
+The quick brown fox jumps over the lazy dog.
+
+DokuWiki is a wiki engine. This wiki page discusses syntax and formatting.

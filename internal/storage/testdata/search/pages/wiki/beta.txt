@@ -1,0 +1,5 @@
+====== Beta Notes ======
+
+A short page about widgets and gadgets.
+
+Syntax examples live on the alpha page.

@@ -164,7 +164,7 @@ func sLegacyGetPage(ctx context.Context, args []Value) (Value, error) {
 	return sGetPageText(ctx, args, false)
 }
 
-// sLegacyGetPageVersion implements wiki.getPageVersion($id, $rev = '').
+// sLegacyGetPageVersion implements wiki.getPageVersion($id, $rev = ”).
 func sLegacyGetPageVersion(ctx context.Context, args []Value) (Value, error) {
 	return sGetPageText(ctx, args, false)
 }
@@ -471,28 +471,23 @@ func sSearchPages(ctx context.Context, args []Value) (Value, error) {
 		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument query"}
 	}
 	query := args[0].phpString()
-	ids, err := s.Store.ListPages(ctx, "")
+	hits, err := s.Store.Search(ctx, query)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	items := make([]Value, 0)
-	q := strings.ToLower(query)
-	for _, id := range ids {
-		text, err := s.Store.ReadPage(ctx, id, 0)
-		if err != nil {
-			continue
+	items := make([]Value, 0, len(hits))
+	for _, hit := range hits {
+		info := pageInfo(ctx, s, hit.ID, 0)
+		title := hit.Title
+		if title == "" {
+			title = string(hit.ID)
 		}
-		count := strings.Count(strings.ToLower(text), q)
-		if count == 0 {
-			continue
-		}
-		info := pageInfo(ctx, s, id, 0)
 		// PageHit inherits Page's fields, then adds score and snippet.
-		v := pageValue(id, 0, info, string(id), "", "")
+		v := pageValue(hit.ID, 0, info, title, "", "")
 		members := v.Members()
 		members = append(members,
-			Member{"score", Int(int64(count))},
-			Member{"snippet", String("")},
+			Member{"score", Int(int64(hit.Score))},
+			Member{"snippet", String(hit.Snippet)},
 		)
 		items = append(items, Struct(members...))
 	}
@@ -764,7 +759,12 @@ func sLockPages(ctx context.Context, args []Value) (Value, error) {
 		if id == "" {
 			continue
 		}
-		unlock, err := s.Store.Lock(ctx, wiki.PageID(id))
+		pageID := wiki.PageID(id)
+		locked, err := s.Store.IsLocked(ctx, pageID)
+		if err != nil || locked {
+			continue
+		}
+		unlock, err := s.Store.Lock(ctx, pageID)
 		if err != nil || unlock == nil {
 			continue
 		}
@@ -909,7 +909,7 @@ func sLegacyACLCheck(ctx context.Context, args []Value) (Value, error) {
 // The shared wiki.Auth interface intentionally exposes only read-side ACL
 // helpers, so login is reported as unsupported (0) exactly like PHP when no
 // auth backend is available.
-func sLogin(context.Context, []Value) (Value, error) { return Int(0), nil }
+func sLogin(context.Context, []Value) (Value, error)  { return Int(0), nil }
 func sLogoff(context.Context, []Value) (Value, error) { return Int(0), nil }
 
 func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
