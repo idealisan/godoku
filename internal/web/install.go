@@ -94,6 +94,12 @@ func (h *Handler) serveInstall(w http.ResponseWriter, r *http.Request) {
 		if !h.storeInstallData(d, lc, root, confDir, dataDir) {
 			content = "<p>" + lang["i_failure"] + "</p>" + printInstallErrors(d)
 		} else {
+			// PHP re-includes local.php on the very next request. Call the
+			// server's rebuild hook before rendering the success page so the
+			// response is already followed by a live, reconfigured handler.
+			if h.cfg.OnInstalled != nil {
+				h.cfg.OnInstalled()
+			}
 			content = "<p>" + lang["i_success"] + "</p>"
 		}
 	default:

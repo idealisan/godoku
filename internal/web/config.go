@@ -5,6 +5,7 @@ package web
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/idealisan/godoku/internal/storage"
@@ -111,6 +112,14 @@ type Config struct {
 	// UseACL mirrors $conf['useacl']. It controls whether the user-tools
 	// menu is rendered at all.
 	UseACL bool
+	// DisableActions mirrors $conf['disableactions'] (comma separated).
+	// Disabled actions fall back to "show" and lose their menu entries.
+	DisableActions string
+	// OnInstalled is called synchronously and exactly once after install.php
+	// has written a complete configuration. The server uses it to rebuild
+	// its handler in-process so the next request already sees the new
+	// settings, matching PHP's per-request include of conf/local.php.
+	OnInstalled func()
 
 	// JSInfo holds extra fields injected into the JSINFO object.
 	JSInfo map[string]any
@@ -125,4 +134,18 @@ type Config struct {
 
 	// HandlerError is called on internal errors. Optional.
 	HandlerError func(http.ResponseWriter, *http.Request, error)
+}
+
+// actionOK mirrors PHP's actionOK(): a comma separated disableactions list
+// disables exactly the named actions.
+func (c Config) actionOK(action string) bool {
+	if c.DisableActions == "" {
+		return true
+	}
+	for _, disabled := range strings.Split(c.DisableActions, ",") {
+		if strings.TrimSpace(disabled) == action {
+			return false
+		}
+	}
+	return true
 }

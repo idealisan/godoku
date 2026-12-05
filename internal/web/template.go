@@ -302,7 +302,9 @@ func (h *Handler) render(model templateModel) []byte {
 			fmt.Fprintf(&b, "                    <li class=\"action logout\"><a href=\"%s&amp;sectok=%s\" title=\"Log Out\" rel=\"nofollow\"><span>Log Out</span>%s</a></li>\n",
 				wl(model.pageID, "logout"), q(model.sectok), svgUserLogout)
 		} else {
-			fmt.Fprintf(&b, "                    <li class=\"action register\"><a href=\"%s\" title=\"Register\" rel=\"nofollow\"><span>Register</span>%s</a></li>\n", wl(model.pageID, "register"), svgUserRegister)
+			if model.cfg.actionOK("register") {
+				fmt.Fprintf(&b, "                    <li class=\"action register\"><a href=\"%s\" title=\"Register\" rel=\"nofollow\"><span>Register</span>%s</a></li>\n", wl(model.pageID, "register"), svgUserRegister)
+			}
 			fmt.Fprintf(&b, "                    <li class=\"action login\"><a href=\"%s&amp;sectok=%s\" title=\"Log In\" rel=\"nofollow\"><span>Log In</span>%s</a></li>\n", wl(model.pageID, "login"), q(model.sectok), svgUserLogin)
 		}
 		b.WriteString("                </ul>\n            </div>\n")
@@ -339,7 +341,10 @@ func (h *Handler) render(model templateModel) []byte {
 			}
 			b.WriteString(`<option value="logout">Log Out</option>`)
 		} else {
-			b.WriteString(`<option value="register">Register</option><option value="login">Log In</option>`)
+			if model.cfg.actionOK("register") {
+				b.WriteString(`<option value="register">Register</option>`)
+			}
+			b.WriteString(`<option value="login">Log In</option>`)
 		}
 		b.WriteString(`</optgroup>`)
 	}

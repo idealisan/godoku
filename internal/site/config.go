@@ -38,6 +38,8 @@ type Config struct {
 	Title string
 	// Version is reported by wiki.getVersion.
 	Version string
+	// License is $conf['license']; passed through to the web template.
+	License string
 	// Lang is $conf['lang'].
 	Lang string
 	// Direction is the HTML text direction ("ltr" or "rtl").
@@ -96,6 +98,9 @@ type Config struct {
 	// Superuser / Manager are comma separated user/group rules.
 	Superuser string
 	Manager   string
+	// DisableActions mirrors $conf['disableactions']: a comma separated
+	// list of actions the wiki refuses to run (e.g. "register").
+	DisableActions string
 	// CaseSensitive controls the auth backend's username matching.
 	CaseSensitive bool
 	// Passcrypt mirrors $conf['passcrypt'] (bcrypt by default).
@@ -190,6 +195,7 @@ func Default() Config {
 		SiteURL:         "http://localhost:8080/",
 		Title:           "DokuWiki",
 		Version:         BuildVersion(),
+		License:         "cc-by-nc-sa",
 		Lang:            "en",
 		Direction:       "ltr",
 		Template:        "dokuwiki",

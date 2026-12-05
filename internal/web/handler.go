@@ -335,6 +335,12 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, act, id strin
 		h.renderPage(w, r, id, "show")
 		return
 	}
+	// PHP's ActionRouter throws ActionDisabledException for any action in
+	// $conf['disableactions'], reports it and falls back to show.
+	if !h.cfg.actionOK(act) {
+		h.renderDisabledAction(w, r, id, act)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, HEAD, POST")
 		http.Error(w, "web: method not allowed", http.StatusMethodNotAllowed)

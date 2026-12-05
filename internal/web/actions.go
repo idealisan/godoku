@@ -956,8 +956,16 @@ func (h *Handler) renderDenied(w http.ResponseWriter, r *http.Request, id string
 }
 
 func (h *Handler) renderUnknownAction(w http.ResponseWriter, r *http.Request, id, act string) {
-	// ActionRouter's NoActionException still renders the normal page
-	// skeleton (breadcrumbs, page body, sidebar) with the error above it.
+	h.renderActionMessage(w, r, id, "Action unknown: "+act)
+}
+
+// renderDisabledAction mirrors ActionRouter's ActionDisabledException: the
+// normal page skeleton is rendered with an error message above the body.
+func (h *Handler) renderDisabledAction(w http.ResponseWriter, r *http.Request, id, act string) {
+	h.renderActionMessage(w, r, id, "Action disabled: "+act)
+}
+
+func (h *Handler) renderActionMessage(w http.ResponseWriter, r *http.Request, id, message string) {
 	ctx := r.Context()
 	text, _, found, _ := h.readPage(ctx, id, 0)
 	body := missingPageBody(id)
@@ -967,6 +975,6 @@ func (h *Handler) renderUnknownAction(w http.ResponseWriter, r *http.Request, id
 		}
 	}
 	h.renderWithBody(w, r, id, "show",
-		msgArea("error", "Action unknown: "+act)+body,
+		msgArea("error", message)+body,
 		withCrumbs(h.breadcrumbs(r, id, found, id)))
 }

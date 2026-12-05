@@ -2,7 +2,12 @@ package server
 
 import (
 	"fmt"
+	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 
 	"github.com/idealisan/godoku/internal/adapters"
 	"github.com/idealisan/godoku/internal/api"
@@ -14,6 +19,23 @@ import (
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
+// reloadHandler is the stable top-level handler handed to http.ListenAndServe.
+// Requests always go to the currently installed handler, so a reload
+// (e.g. right after install.php writes conf/local.php) needs no server
+// restart and no change of the listener.
+type reloadHandler struct {
+	current atomic.Pointer[http.Handler]
+}
+
+func (rh *reloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := rh.current.Load()
+	if h == nil || *h == nil {
+		http.Error(w, "server: handler not initialized", http.StatusServiceUnavailable)
+		return
+	}
+	(*h).ServeHTTP(w, r)
+}
+
 // Server bundles the assembled HTTP handler with its collaborators so tests
 // can inspect and exercise individual layers.
 type Server struct {
@@ -24,12 +46,132 @@ type Server struct {
 	Web      http.Handler
 	API      http.Handler
 	Site     site.Config
+
+	reloader *reloadHandler
+	mu       sync.RWMutex // guards the collaborator snapshots below
+	// baseCfg is the process-level configuration supplied at startup. Every
+	// reload starts from it and overlays conf/local.php, so settings that are
+	// not in the PHP config file (data dir, salt, clock, flags) survive.
+	baseCfg site.Config
+}
+
+// builtComponents is one complete, immutable generation of the service.
+type builtComponents struct {
+	handler  http.Handler
+	store    wiki.Store
+	auth     wiki.Auth
+	renderer wiki.Renderer
+	web      http.Handler
+	api      http.Handler
+	cfg      site.Config
 }
 
 // NewServer assembles the full DokuWiki-compatible HTTP service from a single
 // SiteConfig. cmd/godoku and the end-to-end tests both use this function, so
 // the tested mux is exactly the one the binary serves.
 func NewServer(cfg site.Config) (*Server, error) {
+	reloader := &reloadHandler{}
+	s := &Server{
+		Handler:  reloader,
+		reloader: reloader,
+		baseCfg:  cfg,
+	}
+	if err := s.buildAndSwap(cfg); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// buildAndSwap constructs a new generation and publishes it. The atomic
+// handler switch is the commit point; the collaborator fields are updated
+// immediately after so s.Site and friends describe the same generation.
+func (s *Server) buildAndSwap(cfg site.Config) error {
+	built, err := build(cfg, s.onInstalled)
+	if err != nil {
+		return err
+	}
+	handler := built.handler
+	s.reloader.current.Store(&handler)
+
+	s.mu.Lock()
+	s.Store = built.store
+	s.Auth = built.auth
+	s.Renderer = built.renderer
+	s.Web = built.web
+	s.API = built.api
+	s.Site = built.cfg
+	s.mu.Unlock()
+	return nil
+}
+
+// onInstalled is the web layer's synchronous callback after a successful
+// install. A rebuild failure must not turn a successful installation into a
+// failed HTTP response, so it is only logged.
+func (s *Server) onInstalled() {
+	if err := s.Reload(); err != nil {
+		log.Printf("godoku: reload after install failed: %v", err)
+	}
+}
+
+// Reload re-reads conf/local.php (and the auth files it references) and
+// atomically replaces the running handler. It is called by install.php as
+// soon as the configuration files are written, matching PHP's behaviour of
+// including local.php afresh on every request. A missing local.php is a
+// no-op: there is nothing to overlay yet.
+func (s *Server) Reload() error {
+	s.mu.RLock()
+	base := s.baseCfg
+	s.mu.RUnlock()
+
+	confDir := base.ConfDir
+	if confDir == "" && base.AssetsDir != "" {
+		confDir = filepath.Join(base.AssetsDir, "conf")
+	}
+	if confDir == "" {
+		return nil
+	}
+	localPath := filepath.Join(confDir, "local.php")
+	if _, err := os.Stat(localPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("server: stat %s: %w", localPath, err)
+	}
+
+	cfg := base
+	if err := cfg.LoadLocalPHP(localPath); err != nil {
+		return err
+	}
+	// Point the auth layer at whatever user/ACL files the installer actually
+	// created, and drop stale users from the startup configuration.
+	usersPath := filepath.Join(confDir, "users.auth.php")
+	aclPath := filepath.Join(confDir, "acl.auth.php")
+	if regularFileExists(usersPath) {
+		cfg.UsersFile = usersPath
+		if err := cfg.LoadUsers(); err != nil {
+			return err
+		}
+	} else {
+		cfg.UsersFile = ""
+		cfg.Users = nil
+	}
+	if regularFileExists(aclPath) {
+		cfg.ACLFile = aclPath
+	} else {
+		cfg.ACLFile = ""
+	}
+
+	return s.buildAndSwap(cfg)
+}
+
+func regularFileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// build constructs one complete generation of the service. It must never
+// call Reload or NewServer: the install callback is installed by the caller.
+func build(cfg site.Config, onInstalled func()) (*builtComponents, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -98,20 +240,23 @@ func NewServer(cfg site.Config) (*Server, error) {
 		TocMinHeads: cfg.TocMinHeads,
 		Tagline:     cfg.Tagline,
 		Sidebar:     cfg.Sidebar,
+		License:     cfg.License,
 		ConfDir:     cfg.ConfDir,
 		Mail: web.MailConfig{
 			SMTP: cfg.SMTPServer, SMTPPort: cfg.SMTPPort,
 			SMTPUser: cfg.SMTPUser, SMTPPassword: cfg.SMTPPassword,
 			SMTPTLS: cfg.SMTPTLS, Sendmail: cfg.Sendmail, From: cfg.MailFrom,
 		},
-		FeedRecent:  cfg.Recent,
-		FeedType:    cfg.FeedType,
-		UseHeading:  boolToInt(cfg.UseHeading),
-		Sitemap:     cfg.Sitemap,
-		UseACL:      cfg.UseACL,
-		TCSSeed:     cfg.TCSSeed,
-		TJQuerySeed: cfg.TJQuerySeed,
-		Now:         cfg.Now,
+		FeedRecent:     cfg.Recent,
+		FeedType:       cfg.FeedType,
+		UseHeading:     boolToInt(cfg.UseHeading),
+		Sitemap:        cfg.Sitemap,
+		UseACL:         cfg.UseACL,
+		DisableActions: cfg.DisableActions,
+		OnInstalled:    onInstalled,
+		TCSSeed:        cfg.TCSSeed,
+		TJQuerySeed:    cfg.TJQuerySeed,
+		Now:            cfg.Now,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("adapters: web handler: %w", err)
@@ -163,14 +308,14 @@ func NewServer(cfg site.Config) (*Server, error) {
 		mux.ServeHTTP(w, r)
 	})
 
-	return &Server{
-		Handler:  handler,
-		Store:    store,
-		Auth:     a,
-		Renderer: renderer,
-		Web:      webHandler,
-		API:      apiServer,
-		Site:     cfg,
+	return &builtComponents{
+		handler:  handler,
+		store:    store,
+		auth:     a,
+		renderer: renderer,
+		web:      webHandler,
+		api:      apiServer,
+		cfg:      cfg,
 	}, nil
 }
 

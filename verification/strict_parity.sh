@@ -130,8 +130,8 @@ compare_curl() {
     "$CURL" "${CURL_ARGS[@]}" "${go_args[@]}" >"$T/go.out"
     if cmp -s "$T/php.out" "$T/go.out"; then ok=1; break; fi
     # If the only difference is the taskrunner timestamp, retry.
-    sed -E 's#taskrunner\.php\?id=[^&]*&[0-9]+#taskrunner.php?id=<TIME>#g' "$T/php.out" >"$T/php.norm"
-    sed -E 's#taskrunner\.php\?id=[^&]*&[0-9]+#taskrunner.php?id=<TIME>#g' "$T/go.out" >"$T/go.norm"
+    sed -E 's#taskrunner\.php\?id=[^&]*&(amp;)?[0-9]+#taskrunner.php?id=<TIME>#g' "$T/php.out" >"$T/php.norm"
+    sed -E 's#taskrunner\.php\?id=[^&]*&(amp;)?[0-9]+#taskrunner.php?id=<TIME>#g' "$T/go.out" >"$T/go.norm"
     if ! cmp -s "$T/php.norm" "$T/go.norm"; then break; fi
     sleep 0.2
   done
