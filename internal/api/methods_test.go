@@ -2,6 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,8 +60,8 @@ func TestLoginLogoffWhoAmI(t *testing.T) {
 		v, err := s.call(ctx, name, []Value{String("john"), String("secret")})
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
-		} else if v.Kind() != "int" {
-			t.Errorf("%s: kind = %s, want int", name, v.Kind())
+		} else if v.Kind() != "int" && v.Kind() != "bool" {
+			t.Errorf("%s: kind = %s, want int/bool", name, v.Kind())
 		}
 	}
 	v, err := s.call(ctx, "core.whoAmI", nil)
@@ -170,14 +173,18 @@ func TestRevPassedThrough(t *testing.T) {
 func TestSaveMediaAndDeleteMedia(t *testing.T) {
 	s := testServer(t)
 	ctx := withServer(context.Background(), s)
+	// Use a minimal valid PNG: PHP rejects image content that does not match
+	// the extension (media_contentcheck()).
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0, 1, 2, 3}
 	_, err := s.call(ctx, "core.saveMedia", []Value{
-		String("test.png"), String("aGVsbG8="), Bool(false),
+		String("test.png"), String(base64.StdEncoding.EncodeToString(png)), Bool(false),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantB64 := base64.StdEncoding.EncodeToString(png)
 	v, err := s.call(ctx, "core.getMedia", []Value{String("test.png")})
-	if err != nil || v.phpString() != "aGVsbG8=" {
+	if err != nil || v.phpString() != wantB64 {
 		t.Fatalf("getMedia = %q, %v", v.phpString(), err)
 	}
 	info, err := s.call(ctx, "core.getMediaInfo", []Value{
@@ -186,8 +193,9 @@ func TestSaveMediaAndDeleteMedia(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sum := md5.Sum(png)
 	hash, _ := info.Get("hash")
-	if hash.phpString() != "5d41402abc4b2a76b9719d911017c592" {
+	if hash.phpString() != hex.EncodeToString(sum[:]) {
 		t.Errorf("hash = %q", hash.phpString())
 	}
 }

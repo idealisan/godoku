@@ -48,6 +48,9 @@ type Config struct {
 	// Users maps login names to their profile. It can be loaded from a
 	// conf/users.auth.php file with LoadUsers.
 	Users map[string]UserInfo
+	// UsersFile is the path to conf/users.auth.php. When set, CreateUser and
+	// DeleteUsers write this file, and Login verifies passwords from it.
+	UsersFile string
 }
 
 // UserInfo is the subset of a DokuWiki user record needed for WhoAmI and
@@ -60,9 +63,10 @@ type UserInfo struct {
 
 // Auth implements wiki.Auth.
 type Auth struct {
-	cfg   Config
-	acl   []aclRule
-	users map[string]UserInfo
+	cfg       Config
+	acl       []aclRule
+	users     map[string]UserInfo
+	passwords map[string]string
 }
 
 // aclRule is one parsed ACL line (after %USER% / %GROUP% expansion).
@@ -82,7 +86,14 @@ func New(cfg Config) (*Auth, error) {
 	for k, v := range cfg.Users {
 		users[k] = v
 	}
-	a := &Auth{cfg: cfg, users: users}
+	a := &Auth{cfg: cfg, users: users, passwords: make(map[string]string)}
+	if cfg.UsersFile != "" {
+		if hashes, err := loadPasswordHashes(cfg.UsersFile); err == nil {
+			for k, v := range hashes {
+				a.passwords[k] = v
+			}
+		}
+	}
 	if cfg.ACLFile != "" {
 		lines, err := readACLFile(cfg.ACLFile)
 		if err != nil {

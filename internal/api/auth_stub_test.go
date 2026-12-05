@@ -40,4 +40,18 @@ func (a *authStub) CheckAccess(_ context.Context, _ wiki.PageID, p wiki.Principa
 	return 1
 }
 
+func (a *authStub) CreateUser(context.Context, string, string, string, string, string) error {
+	return nil
+}
+
+func (a *authStub) DeleteUsers(_ context.Context, users []string) ([]string, error) {
+	return users, nil
+}
+
+func (a *authStub) Login(_ context.Context, user, pass string) (bool, error) {
+	return user == "john" && pass == "secret", nil
+}
+
+func (a *authStub) Logoff(context.Context) error { return nil }
+
 var _ wiki.Auth = (*authStub)(nil)

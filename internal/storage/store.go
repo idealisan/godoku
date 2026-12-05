@@ -444,14 +444,22 @@ func (s *Store) WriteMeta(ctx context.Context, id wiki.PageID, m wiki.Metadata, 
 	return WriteMetaFile(path, fromWikiMetadata(m), merge)
 }
 
-// ReadMedia returns the raw bytes of a media file.
-func (s *Store) ReadMedia(ctx context.Context, id string) ([]byte, error) {
+// ReadMedia returns the raw bytes of a media file. When rev is non-zero the
+// file is read from data/media_attic using DokuWiki's "<base>.<rev>.<ext>"
+// naming convention.
+func (s *Store) ReadMedia(ctx context.Context, id string, rev int64) ([]byte, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
 	path, err := s.mediaPath(wiki.PageID(id))
 	if err != nil {
 		return nil, err
+	}
+	if rev != 0 {
+		path, err = s.mediaAtticPath(wiki.PageID(id), rev)
+		if err != nil {
+			return nil, err
+		}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -476,6 +484,9 @@ func (s *Store) WriteMedia(ctx context.Context, id string, data []byte, edit wik
 	path, err := s.mediaPath(wiki.PageID(cleaned))
 	if err != nil {
 		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
 	}
 	oldRev := int64(0)
 	oldSize := int64(0)
@@ -581,8 +592,9 @@ func (s *Store) ListMedia(ctx context.Context, namespace string) ([]string, erro
 	return ids, nil
 }
 
-// MediaInfo describes a media file (existence, mtime, size, MIME type).
-func (s *Store) MediaInfo(ctx context.Context, id string) (wiki.MediaInfo, error) {
+// MediaInfo describes a media file (existence, mtime, size, MIME type). When
+// rev is non-zero the attic revision is inspected instead of the current file.
+func (s *Store) MediaInfo(ctx context.Context, id string, rev int64) (wiki.MediaInfo, error) {
 	if err := checkCtx(ctx); err != nil {
 		return wiki.MediaInfo{}, err
 	}
@@ -590,6 +602,12 @@ func (s *Store) MediaInfo(ctx context.Context, id string) (wiki.MediaInfo, error
 	path, err := s.mediaPath(wiki.PageID(id))
 	if err != nil {
 		return info, err
+	}
+	if rev != 0 {
+		path, err = s.mediaAtticPath(wiki.PageID(id), rev)
+		if err != nil {
+			return info, err
+		}
 	}
 	stat, err := os.Stat(path)
 	if err == nil {
@@ -602,6 +620,49 @@ func (s *Store) MediaInfo(ctx context.Context, id string) (wiki.MediaInfo, error
 	info.Mime = mimeType(info.ID)
 	info.IsImage = strings.HasPrefix(info.Mime, "image/")
 	return info, nil
+}
+
+// DeleteMedia removes a media file and appends a media changelog entry.
+func (s *Store) DeleteMedia(ctx context.Context, id string, edit wiki.PageEdit) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	edit.IsDelete = true
+	return s.WriteMedia(ctx, id, nil, edit)
+}
+
+// IsLocked reports whether a lock file exists for id.
+func (s *Store) IsLocked(ctx context.Context, id wiki.PageID) (bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return false, err
+	}
+	path, err := LockPathWithConfig(s.dataDir, PageID(id), s.cfg)
+	if err != nil {
+		return false, err
+	}
+	_, err = os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return false, &PathError{Op: "stat", Path: path, Err: err}
+}
+
+// ForceUnlock removes a lock file regardless of which request created it.
+func (s *Store) ForceUnlock(ctx context.Context, id wiki.PageID) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	path, err := LockPathWithConfig(s.dataDir, PageID(id), s.cfg)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return &PathError{Op: "remove", Path: path, Err: err}
+	}
+	return nil
 }
 
 // Lock creates data/locks/<md5(id)>.lock and returns an idempotent unlocker.
@@ -644,6 +705,19 @@ func (s *Store) mediaPath(id wiki.PageID) (string, error) {
 		return "", err
 	}
 	return filepath.Join(s.dataDir, "media", filepath.FromSlash(encoded)), nil
+}
+
+// mediaAtticPath mirrors mediaFN($id, $rev): data/media_attic/<ns>/<base>.<rev>.<ext>.
+func (s *Store) mediaAtticPath(id wiki.PageID, rev int64) (string, error) {
+	clean := CleanIDWithConfig(string(id), s.cfg)
+	ext := filepath.Ext(clean)
+	base := strings.TrimSuffix(clean, ext)
+	rel := strings.ReplaceAll(base, ":", "/")
+	encoded, err := encodeFNSegment(rel, s.cfg.fnEncode())
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(s.dataDir, "media_attic", filepath.FromSlash(encoded)) + "." + strconv.FormatInt(rev, 10) + ext, nil
 }
 
 func (s *Store) metaPath(id wiki.PageID, ext string) (string, error) {
@@ -925,6 +999,9 @@ func (s *Store) writeMediaAttic(id wiki.PageID, rev int64, current string) error
 		return err
 	}
 	path := filepath.Join(s.dataDir, "media_attic", filepath.FromSlash(encoded)) + "." + strconv.FormatInt(rev, 10) + ext
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
+	}
 	if err := atomicWrite(path, src, 0o644); err != nil {
 		return err
 	}

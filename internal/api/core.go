@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -100,9 +101,11 @@ func mediaValue(id string, rev int64, info wiki.MediaInfo, hash, author string) 
 	if revision == 0 {
 		revision = info.ModTime
 	}
-	isimage := info.IsImage || strings.HasSuffix(strings.ToLower(id), ".png") ||
-		strings.HasSuffix(strings.ToLower(id), ".jpg") || strings.HasSuffix(strings.ToLower(id), ".jpeg") ||
-		strings.HasSuffix(strings.ToLower(id), ".gif")
+	// PHP's Media class uses preg_match("/\.(jpe?g|gif|png)$/", $id),
+	// which does not consider SVG or other image MIME types an image.
+	lower := strings.ToLower(id)
+	isimage := strings.HasSuffix(lower, ".png") || strings.HasSuffix(lower, ".jpg") ||
+		strings.HasSuffix(lower, ".jpeg") || strings.HasSuffix(lower, ".gif")
 	return Struct(
 		Member{"id", String(id)},
 		Member{"revision", Int(revision)},
@@ -459,9 +462,9 @@ func readPageIndex(s *Server) ([]wiki.PageID, error) {
 	return ids, nil
 }
 
-// sSearchPages and sLegacySearch mirror DokuWiki's fulltext search. The
-// metadata index is not ported yet, so a case-insensitive literal match on
-// page source is used; the response shape matches PHP's PageHit exactly.
+// sSearchPages and sLegacySearch mirror DokuWiki's fulltext search. Scores,
+// snippets and titles come from wiki.Store.Search, which ports the PHP
+// fulltext indexer's tokenization, scoring and snippet extraction.
 func sSearchPages(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
 	if err != nil {
@@ -470,29 +473,23 @@ func sSearchPages(ctx context.Context, args []Value) (Value, error) {
 	if len(args) < 1 {
 		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument query"}
 	}
-	query := args[0].phpString()
-	ids, err := s.Store.ListPages(ctx, "")
+	hits, err := s.Store.Search(ctx, args[0].phpString())
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	items := make([]Value, 0)
-	q := strings.ToLower(query)
-	for _, id := range ids {
-		text, err := s.Store.ReadPage(ctx, id, 0)
-		if err != nil {
-			continue
+	items := make([]Value, 0, len(hits))
+	for _, hit := range hits {
+		info := pageInfo(ctx, s, hit.ID, 0)
+		title := hit.Title
+		if !s.Config.UseHeading {
+			title = string(hit.ID)
 		}
-		count := strings.Count(strings.ToLower(text), q)
-		if count == 0 {
-			continue
-		}
-		info := pageInfo(ctx, s, id, 0)
 		// PageHit inherits Page's fields, then adds score and snippet.
-		v := pageValue(id, 0, info, string(id), "", "")
+		v := pageValue(hit.ID, 0, info, title, "", "")
 		members := v.Members()
 		members = append(members,
-			Member{"score", Int(int64(count))},
-			Member{"snippet", String("")},
+			Member{"score", Int(int64(hit.Score))},
+			Member{"snippet", String(hit.Snippet)},
 		)
 		items = append(items, Struct(members...))
 	}
@@ -764,6 +761,10 @@ func sLockPages(ctx context.Context, args []Value) (Value, error) {
 		if id == "" {
 			continue
 		}
+		locked, err := s.Store.IsLocked(ctx, wiki.PageID(id))
+		if err != nil || locked {
+			continue
+		}
 		unlock, err := s.Store.Lock(ctx, wiki.PageID(id))
 		if err != nil || unlock == nil {
 			continue
@@ -905,12 +906,39 @@ func sLegacyACLCheck(ctx context.Context, args []Value) (Value, error) {
 	return sACLCheck(ctx, normalized)
 }
 
-// Login/logoff/whoAmI need an authenticator that can validate credentials.
-// The shared wiki.Auth interface intentionally exposes only read-side ACL
-// helpers, so login is reported as unsupported (0) exactly like PHP when no
-// auth backend is available.
-func sLogin(context.Context, []Value) (Value, error) { return Int(0), nil }
-func sLogoff(context.Context, []Value) (Value, error) { return Int(0), nil }
+// sLogin / sLogoff mirror ApiCore::login()/logoff(): without ACL they return
+// 0, otherwise the result of the injected authentication backend.
+func sLogin(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !s.Config.UseACL || s.Auth == nil {
+		return Int(0), nil
+	}
+	if len(args) < 2 {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument pass"}
+	}
+	ok, err := s.Auth.Login(ctx, args[0].phpString(), args[1].phpString())
+	if err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	return Bool(ok), nil
+}
+
+func sLogoff(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !s.Config.UseACL || s.Auth == nil {
+		return Int(0), nil
+	}
+	if err := s.Auth.Logoff(ctx); err != nil {
+		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
+	}
+	return Int(1), nil
+}
 
 func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
 	s, err := serverFrom(ctx)
@@ -943,15 +971,102 @@ func sWhoAmI(ctx context.Context, args []Value) (Value, error) {
 	), nil
 }
 
-// sCreateUser / sDeleteUsers require an auth backend with user-modification
-// support, which the shared wiki.Auth interface intentionally does not expose.
-// They return the PHP "not permitted" result instead of faking success.
-func sCreateUser(context.Context, []Value) (Value, error) {
-	return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to create users"}}
+// sCreateUser / sDeleteUsers mirror LegacyApiCore's deprecated user methods.
+// They require an admin and a wiki.Auth backend that supports user changes.
+func sCreateUser(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !s.Config.IsAdmin && !currentPrincipal(ctx, s).Admin {
+		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to create users"}}
+	}
+	if s.Auth == nil {
+		return Nil(), &AccessDeniedError{RemoteError{
+			Code: 114, Message: "Authentication backend doesn't support addUser",
+		}}
+	}
+	if len(args) < 1 || args[0].kind != kindStruct {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument userStruct"}
+	}
+	st := args[0]
+	user, _ := st.Get("user")
+	password, _ := st.Get("password")
+	name, _ := st.Get("name")
+	mail, _ := st.Get("mail")
+	groups, _ := st.Get("groups")
+	groupNames := make([]string, 0)
+	if groups.kind == kindArray {
+		for _, g := range groups.List() {
+			groupNames = append(groupNames, g.phpString())
+		}
+	}
+	// PHP validates these fields before calling the backend.
+	cleanUser := strings.TrimSpace(authCleanUser(user.phpString()))
+	cleanName := strings.TrimSpace(phpStripControlChars(invalidNameChars.ReplaceAllString(name.phpString(), "")))
+	cleanMail := strings.TrimSpace(phpStripControlChars(invalidNameChars.ReplaceAllString(mail.phpString(), "")))
+	if cleanUser == "" {
+		return Nil(), &RemoteError{Code: 401, Message: "Empty or invalid user given"}
+	}
+	if cleanName == "" {
+		return Nil(), &RemoteError{Code: 402, Message: "Empty or invalid user name given"}
+	}
+	if !phpValidEmail(cleanMail) {
+		return Nil(), &RemoteError{Code: 403, Message: "Empty or invalid mail address given"}
+	}
+	if err := s.Auth.CreateUser(ctx, cleanUser, password.phpString(), cleanName, cleanMail, strings.Join(groupNames, ",")); err != nil {
+		return Bool(false), nil
+	}
+	return Bool(true), nil
 }
 
-func sDeleteUsers(context.Context, []Value) (Value, error) {
-	return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to delete users"}}
+func sDeleteUsers(ctx context.Context, args []Value) (Value, error) {
+	s, err := serverFrom(ctx)
+	if err != nil {
+		return Nil(), err
+	}
+	if !s.Config.IsAdmin && !currentPrincipal(ctx, s).Admin {
+		return Nil(), &AccessDeniedError{RemoteError{Code: 114, Message: "Only admins are allowed to delete users"}}
+	}
+	if s.Auth == nil {
+		return Nil(), &AccessDeniedError{RemoteError{
+			Code: 114, Message: "Authentication backend doesn't support delUser",
+		}}
+	}
+	if len(args) < 1 || args[0].kind != kindArray {
+		return Nil(), &RemoteError{Code: faultBadParams, Message: "Missing argument usernames"}
+	}
+	users := make([]string, 0)
+	for _, u := range args[0].List() {
+		users = append(users, authCleanUser(u.phpString()))
+	}
+	deleted, err := s.Auth.DeleteUsers(ctx, users)
+	if err != nil {
+		return Bool(false), nil
+	}
+	return Bool(len(deleted) > 0), nil
+}
+
+// authCleanUser mirrors authplain's cleanUser() with the API's default
+// case-sensitive backend: ':', '/' and ';' become underscores.
+var invalidNameChars = regexp.MustCompile(`[\x00-\x1f:<>&%,;]+`)
+
+func authCleanUser(s string) string {
+	return strings.NewReplacer(":", "_", "/", "_", ";", "_").Replace(s)
+}
+
+func phpStripControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func phpValidEmail(s string) bool {
+	at := strings.LastIndexByte(s, '@')
+	return at > 0 && at < len(s)-1 && !strings.ContainsAny(s, " \t\r\n") && strings.Contains(s[at+1:], ".")
 }
 
 // readFile joins dataDir and a relative path and reads the file.

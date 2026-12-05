@@ -16,8 +16,10 @@ type memStore struct {
 	pages   map[wiki.PageID]string
 	revs    map[wiki.PageID][]wiki.Revision
 	info    map[wiki.PageID]wiki.PageInfo
-	media   map[string][]byte
-	mediaIn map[string]wiki.MediaInfo
+	media    map[string][]byte
+	mediaRev map[string]map[int64][]byte
+	mediaIn  map[string]wiki.MediaInfo
+	locks    map[wiki.PageID]bool
 }
 
 func newMemStore() *memStore {
@@ -26,7 +28,9 @@ func newMemStore() *memStore {
 		revs:  make(map[wiki.PageID][]wiki.Revision),
 		info:  make(map[wiki.PageID]wiki.PageInfo),
 		media: make(map[string][]byte),
+		mediaRev: make(map[string]map[int64][]byte),
 		mediaIn: make(map[string]wiki.MediaInfo),
+		locks: make(map[wiki.PageID]bool),
 	}
 }
 
@@ -142,9 +146,17 @@ func (m *memStore) ReadMeta(context.Context, wiki.PageID) (wiki.Metadata, error)
 
 func (m *memStore) WriteMeta(context.Context, wiki.PageID, wiki.Metadata, bool) error { return nil }
 
-func (m *memStore) ReadMedia(_ context.Context, id string) ([]byte, error) {
+func (m *memStore) ReadMedia(_ context.Context, id string, rev int64) ([]byte, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if rev != 0 {
+		if byRev, ok := m.mediaRev[id]; ok {
+			if data, ok := byRev[rev]; ok {
+				return data, nil
+			}
+		}
+		return nil, fmt.Errorf("media %q revision %d not found", id, rev)
+	}
 	data, ok := m.media[id]
 	if !ok {
 		return nil, fmt.Errorf("media %q not found", id)
@@ -152,9 +164,19 @@ func (m *memStore) ReadMedia(_ context.Context, id string) ([]byte, error) {
 	return data, nil
 }
 
-func (m *memStore) WriteMedia(_ context.Context, id string, data []byte, _ wiki.PageEdit) error {
+func (m *memStore) WriteMedia(_ context.Context, id string, data []byte, edit wiki.PageEdit) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if old, ok := m.media[id]; ok {
+		rev := edit.Timestamp
+		if rev == 0 {
+			rev = currentUnix() - 1
+		}
+		if m.mediaRev[id] == nil {
+			m.mediaRev[id] = make(map[int64][]byte)
+		}
+		m.mediaRev[id][rev] = old
+	}
 	m.media[id] = append([]byte(nil), data...)
 	info := m.mediaIn[id]
 	info.ID = id
@@ -162,6 +184,14 @@ func (m *memStore) WriteMedia(_ context.Context, id string, data []byte, _ wiki.
 	info.Size = int64(len(data))
 	info.ModTime = currentUnix()
 	m.mediaIn[id] = info
+	return nil
+}
+
+func (m *memStore) DeleteMedia(_ context.Context, id string, _ wiki.PageEdit) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.media, id)
+	delete(m.mediaIn, id)
 	return nil
 }
 
@@ -176,9 +206,17 @@ func (m *memStore) ListMedia(_ context.Context, _ string) ([]string, error) {
 	return ids, nil
 }
 
-func (m *memStore) MediaInfo(_ context.Context, id string) (wiki.MediaInfo, error) {
+func (m *memStore) MediaInfo(ctx context.Context, id string, rev int64) (wiki.MediaInfo, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if rev != 0 {
+		if byRev, ok := m.mediaRev[id]; ok {
+			if data, ok := byRev[rev]; ok {
+				return wiki.MediaInfo{ID: id, Exists: true, Size: int64(len(data)), ModTime: rev}, nil
+			}
+		}
+		return wiki.MediaInfo{ID: id}, nil
+	}
 	if info, ok := m.mediaIn[id]; ok {
 		return info, nil
 	}
@@ -189,7 +227,50 @@ func (m *memStore) MediaInfo(_ context.Context, id string) (wiki.MediaInfo, erro
 }
 
 func (m *memStore) Lock(_ context.Context, id wiki.PageID) (wiki.UnlockFunc, error) {
-	return func() error { return nil }, nil
+	m.mu.Lock()
+	m.locks[id] = true
+	m.mu.Unlock()
+	return func() error {
+		m.mu.Lock()
+		delete(m.locks, id)
+		m.mu.Unlock()
+		return nil
+	}, nil
+}
+
+func (m *memStore) IsLocked(_ context.Context, id wiki.PageID) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.locks[id], nil
+}
+
+func (m *memStore) ForceUnlock(_ context.Context, id wiki.PageID) error {
+	m.mu.Lock()
+	delete(m.locks, id)
+	m.mu.Unlock()
+	return nil
+}
+
+// Search implements a minimal case-insensitive fulltext search for tests.
+func (m *memStore) Search(ctx context.Context, query string) ([]wiki.SearchHit, error) {
+	ids, err := m.ListPages(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	q := strings.ToLower(query)
+	out := make([]wiki.SearchHit, 0)
+	for _, id := range ids {
+		text, err := m.ReadPage(ctx, id, 0)
+		if err != nil {
+			continue
+		}
+		count := strings.Count(strings.ToLower(text), q)
+		if count == 0 {
+			continue
+		}
+		out = append(out, wiki.SearchHit{ID: id, Score: count, Snippet: "snippet:" + string(id), Title: string(id)})
+	}
+	return out, nil
 }
 
 var _ wiki.Store = (*memStore)(nil)
