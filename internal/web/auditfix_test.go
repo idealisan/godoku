@@ -56,7 +56,7 @@ func (a *auditAuth) Login(ctx context.Context, user, pass string) (bool, error) 
 	}
 	return false, nil
 }
-func (a *auditAuth) Logoff(context.Context) error { a.user = ""; return nil }
+func (a *auditAuth) Logoff(context.Context) error  { a.user = ""; return nil }
 func (a *auditAuth) IsAdmin(p wiki.Principal) bool { return p.Admin }
 func (a *auditAuth) IsManager(wiki.Principal) bool { return false }
 func (a *auditAuth) UserInfo(_ context.Context, user string) (wiki.Principal, bool) {
