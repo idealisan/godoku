@@ -6,7 +6,7 @@ package auth
 import (
 	"bufio"
 	"context"
-	"crypto/sha1"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -441,8 +441,8 @@ func (a *Auth) cookieName() string {
 	if base == "" {
 		base = "/"
 	}
-	sum := sha1.Sum([]byte(base)) // name is only used as a key; sha1 is fine
-	return "DW" + hex.EncodeToString(sum[:])[:8]
+	sum := md5.Sum([]byte(base))
+	return "DW" + hex.EncodeToString(sum[:])
 }
 
 // WritePrincipal stores p on the context's request when HTTP context is
