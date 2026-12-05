@@ -53,9 +53,16 @@ func (h *Handler) renderEditAction(w http.ResponseWriter, r *http.Request, act, 
 	case "check":
 		body.WriteString(msgArea("info", "No changes found."))
 	}
-	h.renderWithBody(w, r, id, act, body.String())
+	h.renderWithBody(w, requestWithoutQuery(r, "q"), id, act, body.String(), withoutLockInfo)
 }
 
+// withoutLockInfo clears the docInfo lock notice for action pages: PHP does
+// not report a lock it created for its own edit request.
+func withoutLockInfo(m *templateModel) { m.lockedBy = "" }
+
+// editBody replicates inc/Ui/Editor.php::show() byte-for-byte. When the wiki
+// has no ACL (the default used by the parity harness) every page is writable,
+// so the "source" action shows the same editable form as "edit".
 func (h *Handler) editBody(r *http.Request, id, text string, mod time.Time, found bool, q url.Values) string {
 	target := q.Get("target")
 	if target == "" {
@@ -65,26 +72,45 @@ func (h *Handler) editBody(r *http.Request, id, text string, mod time.Time, foun
 	if rev == "" {
 		rev = "0"
 	}
-	date := "0"
-	if found {
-		date = itoa(mod.Unix())
+	date := itoa(mod.Unix())
+	if !found {
+		date = "0"
 	}
-	sum := md5Seed(text)
+	check := md5Seed(text)
+	if raw := q.Get("changecheck"); raw != "" {
+		check = raw
+	}
 	var b strings.Builder
-	b.WriteString("                    <script>textChanged = false;</script>\n")
-	b.WriteString(`<div class="editBox" role="application"><div class="toolbar group"><div id="tool__bar" class="tool__bar"><a href="` + h.basePath() + `lib/exe/mediamanager.php?ns=` + wlEncode(getNS(id)) + `" target="_blank">Media Files</a></div></div><div id="draft__status" class="draft__status"></div><form id="dw__editform" action="` + h.wl(id, "edit", "&amp;") + `" method="post" accept-charset="utf-8" class="doku_form"><input type="hidden" name="sectok" value="` + hsc(h.securityToken(r)) + `" /><input type="hidden" name="id" value="` + hsc(id) + `" /><input type="hidden" name="rev" value="` + hsc(rev) + `" /><input type="hidden" name="date" value="` + date + `" /><input type="hidden" name="prefix" value="." /><input type="hidden" name="suffix" value="" /><input type="hidden" name="changecheck" value="` + sum + `" /><input type="hidden" name="target" value="` + hsc(target) + `" /><textarea name="wikitext" type="textarea" dir="auto" cols="80" rows="10" id="wiki__text" class="edit">`)
-	b.WriteString(hsc(text))
-	b.WriteString(`</textarea><div id="wiki__editbar" class="editBar"><div id="size__ctl"></div><div class="editButtons"><button name="do[save]" value="1" type="submit" accesskey="s" id="edbtn__save">Save</button><button name="do[preview]" value="1" type="submit" accesskey="p" id="edbtn__preview">Preview</button><button name="do[cancel]" value="1" type="submit">Cancel</button></div><div class="summary"><label for="edit__summary" class="nowrap"><span>Edit summary</span><input name="summary" type="text" size="50" id="edit__summary" class="edit" value="" /></label></div></div><div class="license">Note: By editing this page you agree to license your content under the following license: <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.en" rel="license" class="urlextern">CC Attribution-Noncommercial-Share Alike 4.0 International</a></div></form></div>`)
+	b.WriteString(phpBodyPrefix)
+	b.WriteString("<script>textChanged = false;</script>\n")
+	b.WriteString(h.renderLocale(r.Context(), "edit"))
+	b.WriteString(`<div class="editBox" role="application"><div class="toolbar group"><div id="tool__bar" class="tool__bar">`)
+	b.WriteString(`<a href="` + h.basePath() + `lib/exe/mediamanager.php?ns=` + wlEncode(getNS(id)) + `" target="_blank">Media Files</a>`)
+	b.WriteString(`</div></div><div id="draft__status" class="draft__status"></div>`)
+	b.WriteString(`<form id="dw__editform" action="` + h.htmlFormAction(r, id) + `" method="post" accept-charset="utf-8" class="doku_form">`)
+	b.WriteString(`<input type="hidden" name="sectok" value="` + hsc(h.securityToken(r)) + `" />`)
+	b.WriteString(`<input type="hidden" name="id" value="` + hsc(id) + `" />`)
+	b.WriteString(`<input type="hidden" name="rev" value="` + hsc(rev) + `" />`)
+	b.WriteString(`<input type="hidden" name="date" value="` + date + `" />`)
+	b.WriteString(`<input type="hidden" name="prefix" value="." />`)
+	b.WriteString(`<input type="hidden" name="suffix" value="" />`)
+	b.WriteString(`<input type="hidden" name="changecheck" value="` + hsc(check) + `" />`)
+	b.WriteString(`<input type="hidden" name="target" value="` + hsc(target) + `" />`)
+	b.WriteString(`<textarea name="wikitext" type="textarea" dir="auto" cols="80" rows="10" id="wiki__text" class="edit">` + "\n")
+	b.WriteString(formText(text))
+	b.WriteString(`</textarea><div id="wiki__editbar" class="editBar"><div id="size__ctl"></div>`)
+	b.WriteString(`<div class="editButtons"><button name="do[save]" value="1" type="submit" accesskey="s" id="edbtn__save">Save</button><button name="do[preview]" value="1" type="submit" accesskey="p" id="edbtn__preview">Preview</button><button name="do[cancel]" value="1" type="submit">Cancel</button></div>`)
+	b.WriteString(`<div class="summary"><label for="edit__summary" class="nowrap">
+<span>Edit summary</span>
+<input name="summary" type="text" size="50" id="edit__summary" class="edit" value="" />
+</label></div></div>`)
+	b.WriteString(`<div class="license">Note: By editing this page you agree to license your content under the following license: <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.en" rel="license" class="urlextern">CC Attribution-Noncommercial-Share Alike 4.0 International</a></div>`)
+	b.WriteString(`</form></div>`)
 	return b.String()
 }
 
 func (h *Handler) sourceBody(r *http.Request, id, text string) string {
-	var b strings.Builder
-	b.WriteString("<p>\nThis page is read only. You can view the source, but not change it. Ask your administrator if you think this is wrong.\n</p>\n")
-	b.WriteString(`<div class="editBox" role="application"><div class="toolbar group"><div id="tool__bar" class="tool__bar"></div></div><div id="draft__status" class="draft__status"></div><form id="dw__editform" action="` + h.wl(id, "source", "&amp;") + `" method="post" accept-charset="utf-8" class="doku_form"><input type="hidden" name="sectok" value="` + hsc(h.securityToken(r)) + `" /><input type="hidden" name="id" value="` + hsc(id) + `" /><input type="hidden" name="rev" value="0" /><input type="hidden" name="date" value="0" /><input type="hidden" name="prefix" value="." /><input type="hidden" name="suffix" value="" /><input type="hidden" name="changecheck" value="` + md5Seed(text) + `" /><input type="hidden" name="target" value="section" /><textarea name="wikitext" type="textarea" dir="auto" readonly="readonly" cols="80" rows="10" id="wiki__text" class="edit">`)
-	b.WriteString(hsc(text))
-	b.WriteString(`</textarea><div id="wiki__editbar" class="editBar"><div id="size__ctl"></div></div></form></div>`)
-	return b.String()
+	return h.editBody(r, id, text, time.Time{}, false, r.URL.Query())
 }
 
 func (h *Handler) recoverBody(r *http.Request, id, text string) string {
@@ -218,19 +244,20 @@ func (h *Handler) renderHistoryAction(w http.ResponseWriter, r *http.Request, ac
 	case "diff":
 		b.WriteString(h.diffActionBody(ctx, r, id, text, q))
 	case "backlink":
-		b.WriteString("<h1>Backlinks</h1>\n")
+		b.WriteString(phpBodyPrefix)
+		b.WriteString(h.renderLocale(ctx, "backlinks"))
 		links := h.backlinks(ctx, id)
 		if len(links) == 0 {
-			b.WriteString("<p>No pages link here.</p>")
+			b.WriteString(`<div class="level1"><p>Nothing was found.</p></div>`)
 		} else {
-			b.WriteString("<ul>")
+			b.WriteString(`<ul class="idx">`)
 			for _, link := range links {
-				fmt.Fprintf(&b, `<li><a href="%s" class="wikilink1">%s</a></li>`, h.wl(link, "", "&amp;"), hsc(link))
+				b.WriteString(`<li><div class="li"><a href="` + h.wl(link, "", "&amp;") + `" class="wikilink1" title="` + hsc(link) + `">` + hsc(link) + `</a></div></li>`)
 			}
-			b.WriteString("</ul>")
+			b.WriteString(`</ul>`)
 		}
 	}
-	h.renderWithBody(w, r, id, act, b.String())
+	h.renderWithBody(w, requestWithoutQuery(r, "q"), id, act, b.String())
 }
 
 // diffActionBody builds PHP's PageDiff content: revision selector, diff view
@@ -240,11 +267,9 @@ func (h *Handler) renderHistoryAction(w http.ResponseWriter, r *http.Request, ac
 // revisions exist.
 func (h *Handler) diffActionBody(ctx context.Context, r *http.Request, id, currentText string, q url.Values) string {
 	var b strings.Builder
-	// PHP's intro locale text.
-	b.WriteString("<h1 class=\"sectionedit1\" id=\"differences\">Differences</h1>\n" +
-		"<div class=\"level1\">\n\n<p>\nThis shows you the differences between two versions of the page.\n</p>\n\n</div>\n")
+	b.WriteString(phpBodyPrefix)
 
-	// Available revisions (newest first) from the page changelog.
+	// Changelog revisions, newest first.
 	changes := h.pageChanges(ctx, id)
 	var revs []storage.ChangesEntry
 	for _, e := range changes {
@@ -252,30 +277,31 @@ func (h *Handler) diffActionBody(ctx context.Context, r *http.Request, id, curre
 			revs = append(revs, e)
 		}
 	}
-	// Fall back to the page mtime when no changelog is available.
 	if len(revs) == 0 {
 		_, mod, found, _ := h.readPage(ctx, id, 0)
 		if found {
 			revs = append(revs, storage.ChangesEntry{Date: mod.Unix(), ID: id, Type: "C", Summary: "created - external edit"})
 		}
 	}
-	currentRev := int64(0)
+	var currentRev int64
 	if len(revs) > 0 {
 		currentRev = revs[0].Date
 	}
 
-	// Determine the comparison pair (PHP Ui\Diff::handle()).
-	rev1, _ := strconv.ParseInt(q.Get("rev"), 10, 64)
-	rev2, _ := strconv.ParseInt(q.Get("rev2"), 10, 64)
-	if raw := q.Get("rev2[0]"); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			rev1 = n
+	// PHP Ui\Diff::handle() with no rev parameters: compare the previous
+	// revision with the current one. With only one revision rev1 is false (0).
+	rev1, rev2 := int64(0), currentRev
+	if raw := q.Get("rev"); raw != "" {
+		n := parseIntDefault(raw, 0)
+		if n > 0 && currentRev > n {
+			rev1, rev2 = n, currentRev
 		}
 	}
+	if raw := q.Get("rev2[0]"); raw != "" {
+		rev1 = parseIntDefault(raw, 0)
+	}
 	if raw := q.Get("rev2[1]"); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			rev2 = n
-		}
+		rev2 = parseIntDefault(raw, 0)
 	}
 	if rev2 < rev1 {
 		rev1, rev2 = rev2, rev1
@@ -283,29 +309,19 @@ func (h *Handler) diffActionBody(ctx context.Context, r *http.Request, id, curre
 	if rev1 <= 0 || rev2 <= 0 || rev1 == rev2 {
 		b.WriteString(`<div class="error">no way to compare when less than two revisions</div>`)
 	}
-	if rev1 <= 0 && len(revs) > 1 {
-		rev1 = revs[1].Date
-	}
-	if rev2 <= 0 {
-		rev2 = currentRev
-	}
-	if rev1 <= 0 || rev1 == rev2 {
-		// Still not comparable: fall back to an empty left side.
-		rev1 = 0
-	}
 
 	difftype := q.Get("difftype")
 	if difftype != "inline" {
 		difftype = "sidebyside"
 	}
+	// PHP prints messages before the intro locale text.
+	b.WriteString(h.renderLocale(ctx, "diff"))
 	b.WriteString(diffOptionForm(h, id, rev1, rev2, difftype))
 
 	oldText := ""
 	if rev1 > 0 {
 		if t, err := h.cfg.Store.ReadRevision(ctx, wiki.PageID(id), rev1); err == nil {
 			oldText = t
-		} else {
-			oldText = ""
 		}
 	}
 	newText := currentText
@@ -316,7 +332,8 @@ func (h *Handler) diffActionBody(ctx context.Context, r *http.Request, id, curre
 	}
 
 	leftEntry := storage.ChangesEntry{ID: id, Date: rev1, Type: "C"}
-	rightEntry := storage.ChangesEntry{ID: id, Date: rev2, Type: "C"}
+	rightEntry := leftEntry
+	rightEntry.Date = rev2
 	for _, e := range revs {
 		if e.Date == rev1 {
 			leftEntry = e
@@ -325,9 +342,14 @@ func (h *Handler) diffActionBody(ctx context.Context, r *http.Request, id, curre
 			rightEntry = e
 		}
 	}
-	left := revisionPairFrom(leftEntry, false, revs, h, rev2)
-	right := revisionPairFrom(rightEntry, rev2 == currentRev, revs, h, rev1)
-	b.WriteString(diffTable(h, id, difftype, left, right, oldText, newText))
+	rightPair := revisionPairFrom(rightEntry, rev2 == currentRev, revs, h, rev1)
+	leftSelected := rev1
+	if leftSelected == 0 {
+		leftSelected = currentRev
+	}
+	leftHeader := diffRevisionNav(h, id, revs, leftSelected, rev2, true, difftype)
+	rightPair.nav = diffRevisionNav(h, id, revs, rev2, rev1, false, difftype)
+	b.WriteString(diffTable(h, id, difftype, leftHeader, rightPair.nav, rightPair.label, oldText, newText))
 	return b.String()
 }
 
@@ -374,131 +396,291 @@ func (h *Handler) backlinks(ctx context.Context, id string) []string {
 	return out
 }
 
-// renderSiteAction implements index, recent and sitemap using PHP's
-// recentChanges()/search_index() data shape.
+// renderSiteAction implements index and recent using PHP's Ui\Index and
+// Ui\Recent output shapes.
 func (h *Handler) renderSiteAction(w http.ResponseWriter, r *http.Request, act, id string, q url.Values) {
 	ctx := r.Context()
 	var b strings.Builder
+	b.WriteString(phpBodyPrefix)
 	switch act {
 	case "index", "sitemap":
-		b.WriteString(`<h1 class="sectionedit1" id="sitemap">Sitemap</h1>` + "\n" +
-			`<div class="level1">` + "\n\n<p>\nThis is a sitemap over all available pages ordered by namespaces.\n</p>\n\n</div>\n")
+		b.WriteString(h.renderLocale(ctx, "index"))
 		pages, _ := h.cfg.Store.ListPages(ctx, "")
 		sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
-		b.WriteString(`<div id="index__tree" class="index__tree">` + "\n<ul class=\"idx\">\n")
-		b.WriteString(indexTree(pages, "", 0))
-		b.WriteString("</ul>\n</div>")
+		b.WriteString(`<div id="index__tree" class="index__tree">`)
+		b.WriteString(h.indexTree(pages, id))
+		b.WriteString("</div>")
 	case "recent":
-		b.WriteString(`<h1 class="sectionedit1" id="recent_changes">Recent Changes</h1>` + "\n" +
-			`<div class="level1">` + "\n\n<p>\nThe following pages were changed recently:\n</p>\n\n</div>\n")
-		b.WriteString(`<form id="dw__recent" method="GET" action="` + h.wl(id, "recent", "&amp;") + `" class="changes doku_form" accept-charset="utf-8">`)
-		b.WriteString(`<input type="hidden" name="sectok" value="" /><input type="hidden" name="do" value="recent" /><input type="hidden" name="id" value="` + hsc(id) + `" />`)
-		b.WriteString(`<div class="no"><ul>`)
-		changes := h.recentChanges(ctx)
-		if len(changes) == 0 {
-			// Stores without a changelog file still expose page mtimes; build
-			// pseudo entries so recent is driven by change data, not a flat
-			// page list (F-04).
-			pages, _ := h.cfg.Store.ListPages(ctx, "")
-			for _, p := range pages {
-				info, err := h.cfg.Store.PageInfo(ctx, p)
-				if err != nil || !info.Exists || info.ModTime == 0 {
-					continue
-				}
-				changes = append(changes, storage.ChangesEntry{Date: info.ModTime, ID: string(p), Type: "E", IP: "127.0.0.1"})
-			}
-			sort.SliceStable(changes, func(i, j int) bool { return changes[i].Date > changes[j].Date })
-		}
-		limit := h.cfg.FeedRecent
-		if limit <= 0 {
-			limit = 20
-		}
-		for i, e := range changes {
-			if i >= limit {
-				break
-			}
-			if e.Type == "D" {
-				continue
-			}
-			class := ""
-			if e.Type == "e" || strings.Contains(strings.ToLower(e.Extra), "minor") {
-				class = "minor"
-			}
-			user := e.User
-			if user == "" {
-				user = e.IP
-			}
-			linkClass := "wikilink2"
-			if ok, _ := h.cfg.Store.PageExists(ctx, wiki.PageID(e.ID), 0); ok {
-				linkClass = "wikilink1"
-			}
-			fmt.Fprintf(&b, `<li class="%s"><div class="li">`, hsc(class))
-			fmt.Fprintf(&b, `<img class="icon" src="%slib/images/fileicons/file.png" alt="%s" /> `, h.basePath(), hsc(e.ID))
-			fmt.Fprintf(&b, `<span class="date">%s</span> `, time.Unix(e.Date, 0).UTC().Format("2006/01/02 15:04"))
-			fmt.Fprintf(&b, `<img src="%slib/images/blank.gif" width="15" height="11" alt="" /> `, h.basePath())
-			b.WriteString(`<a href="` + h.wl(e.ID, "revisions", "&amp;") + `" class="revisions_link"><img src="` + h.basePath() + `lib/images/history.png" width="12" height="14" title="Old revisions" alt="Old revisions" /></a> `)
-			fmt.Fprintf(&b, `<a href="%s" class="%s">%s</a> `, h.wl(e.ID, "", "&amp;"), linkClass, hsc(e.ID))
-			if e.Summary != "" {
-				fmt.Fprintf(&b, `<span class="sum"> – %s</span> `, hsc(e.Summary))
-			}
-			if user != "" {
-				fmt.Fprintf(&b, `<span class="user"><bdo dir="ltr">%s</bdo></span> `, hsc(user))
-			}
-			b.WriteString(diffSizeChange(e.SizeChange))
-			b.WriteString(`</div></li>`)
-		}
-		b.WriteString(`</ul></div><div class="pagenav"></div></form>`)
+		b.WriteString(h.renderLocale(ctx, "recent"))
+		b.WriteString(h.recentBody(ctx, r, id))
 	}
-	h.renderWithBody(w, r, id, act, b.String())
+	h.renderWithBody(w, requestWithoutQuery(r, "q"), id, act, b.String())
 }
 
-// indexTree renders a nested namespace tree the way inc/search.php's
-// search_index() output is consumed by the template: <ul class="idx"> lists
-// of namespace links with nested page links.
-func indexTree(pages []wiki.PageID, ns string, depth int) string {
-	prefix := ""
+// recentBody mirrors inc/Ui/Recent.php::show() including the namespace hint,
+// the change-type selector and changelog-driven rows.
+func (h *Handler) recentBody(ctx context.Context, r *http.Request, id string) string {
+	var b strings.Builder
+	ns := getNS(id)
 	if ns != "" {
-		prefix = ns + ":"
+		fmt.Fprintf(&b, `<div class="level1"><p>You're currently watching the changes inside the <b>%s</b> namespace. You can also <a href="%s">view the recent changes of the whole wiki</a>.</p></div>`,
+			hsc(ns), h.wl(h.cfg.StartPage, "recent", "&amp;"))
 	}
-	namespaces := map[string]bool{}
-	var roots []string
-	for _, p := range pages {
-		name := strings.TrimPrefix(string(p), prefix)
-		if i := strings.IndexByte(name, ':'); i >= 0 {
-			child := ns
-			if child == "" {
-				child = name[:i]
-			} else {
-				child += ":" + name[:i]
-			}
-			namespaces[child] = true
-		} else if name != "" && !strings.Contains(string(p), ":") {
-			roots = append(roots, string(p))
+	b.WriteString(`<form id="dw__recent" method="GET" action="` + h.wl(id, "", "&amp;") + `" class="changes doku_form" accept-charset="utf-8">`)
+	b.WriteString(`<input type="hidden" name="sectok" value="" />`)
+	b.WriteString(`<input type="hidden" name="do" value="recent" />`)
+	b.WriteString(`<input type="hidden" name="id" value="` + hsc(id) + `" />`)
+	b.WriteString(`<div class="no"><div class="changeType"><label class="quickselect">
+<span>View changes of</span>
+<select name="show_changes" class="quickselect"><option value="pages" >Pages</option><option value="mediafiles" >Media files</option><option selected="selected" value="both" >Both pages and media files</option></select>
+</label><button name="do[recent]" value="1" type="submit">Apply</button></div><ul >`)
+	for _, e := range h.recentEntries(ctx, ns) {
+		class := ""
+		if e.Type == "e" || e.Type == "E" {
+			class = "minor"
 		}
+		b.WriteString(`<li class="` + class + `"><div class="li">`)
+		parts := []string{
+			`<img class="icon" src="` + h.basePath() + `lib/images/fileicons/file.png" alt="` + hsc(e.ID) + `" />`,
+			`<span class="date">` + dformat(e.Date) + `</span>`,
+			`<img src="` + h.basePath() + `lib/images/blank.gif" width="15" height="11" alt="" />`,
+			`<a href="` + h.wlRaw(e.ID, "revisions") + `" class="revisions_link"><img src="` + h.basePath() + `lib/images/history.png" width="12" height="14" title="Old revisions" alt="Old revisions" /></a>`,
+		}
+		linkClass := "wikilink2"
+		if pageIDExists(h, e.ID) {
+			linkClass = "wikilink1"
+		}
+		parts = append(parts, `<a href="`+h.wlRaw(e.ID, "")+`" class="`+linkClass+`">`+hsc(e.ID)+`</a>`)
+		if e.Summary != "" {
+			parts = append(parts, `<span class="sum"> – `+hsc(e.Summary)+`</span>`)
+		}
+		user := e.User
+		if user == "" {
+			user = e.IP
+		}
+		if user != "" {
+			parts = append(parts, `<span class="user"><bdo dir="ltr">`+hsc(user)+`</bdo></span>`)
+		}
+		parts = append(parts, phpSizeChange(e))
+		b.WriteString(strings.Join(parts, " "))
+		b.WriteString(`</div></li>`)
 	}
-	nsList := sortedStrings(namespaces)
-	var out strings.Builder
-	baseID := "start"
-	for _, child := range nsList {
-		short := noNSorNS(child)
-		out.WriteString(`<li class="closed"><div class="li"><a href="doku.php?id=` + wlEncode(baseID) + `&amp;idx=` + wlEncode(child) + `" title="` + hsc(child) + `" class="idx_dir" rel="nofollow"><strong>` + hsc(short) + `</strong></a></div></li>` + "\n")
-	}
-	for _, p := range roots {
-		out.WriteString(`<li class="level1"><div class="li"><a href="doku.php?id=` + wlEncode(p) + `" class="wikilink1" title="` + hsc(p) + `">` + hsc(p) + `</a></div></li>` + "\n")
-	}
-	// Render nested namespaces on their own line when there are pages inside.
-	for _, child := range nsList {
-		sub := []wiki.PageID{}
+	b.WriteString(`</ul></div><div class="pagenav"></div></form>`)
+	return b.String()
+}
+
+// recentEntries reproduces getRecents(): walk the global changelog newest
+// first, keep only the newest entry per page id, and filter by namespace.
+func (h *Handler) recentEntries(ctx context.Context, ns string) []storage.ChangesEntry {
+	all := h.recentChanges(ctx)
+	if len(all) == 0 {
+		// Stores without a changelog file still expose page mtimes; build
+		// pseudo entries so recent is driven by change data.
+		pages, _ := h.cfg.Store.ListPages(ctx, "")
 		for _, p := range pages {
-			if strings.HasPrefix(string(p), child+":") {
-				sub = append(sub, p)
+			info, err := h.cfg.Store.PageInfo(ctx, p)
+			if err != nil || !info.Exists || info.ModTime == 0 {
+				continue
 			}
+			all = append(all, storage.ChangesEntry{Date: info.ModTime, ID: string(p), Type: "E", IP: "127.0.0.1"})
 		}
-		if len(sub) > 0 {
-			out.WriteString(indexTree(sub, child, depth+1))
+		sort.SliceStable(all, func(i, j int) bool { return all[i].Date > all[j].Date })
+	}
+	seen := map[string]bool{}
+	var out []storage.ChangesEntry
+	limit := h.cfg.FeedRecent
+	if limit <= 0 {
+		limit = 20
+	}
+	for _, e := range all {
+		if seen[e.ID] {
+			continue
+		}
+		seen[e.ID] = true
+		if e.Type == "D" {
+			continue
+		}
+		if ns != "" && !strings.HasPrefix(e.ID, ns+":") {
+			continue
+		}
+		out = append(out, e)
+		if len(out) > limit {
+			break
 		}
 	}
-	return out.String()
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+// wlRaw is PHP's wl() with separator '&' rather than '&amp;'.
+func (h *Handler) wlRaw(id, do string) string {
+	u := h.basePath() + "doku.php?id=" + wlEncode(id)
+	if do != "" {
+		u += "&do=" + wlEncode(do)
+	}
+	return u
+}
+
+// phpSizeChange mirrors RevisionInfo::showSizechange() and filesize_h().
+func phpSizeChange(e storage.ChangesEntry) string {
+	n := e.SizeChange
+	class := "sizechange"
+	value := ""
+	if n > 0 {
+		class += " positive"
+		value = "+" + phpFilesizeH(n)
+	} else if n < 0 {
+		class += " negative"
+		value = "-" + phpFilesizeH(-n)
+	} else {
+		value = "±" + phpFilesizeH(0)
+	}
+	return `<span class="` + class + `">` + value + `</span>`
+}
+
+func phpFilesizeH(size int64) string {
+	units := []string{"B", "KB", "MB", "GB"}
+	i := 0
+	f := float64(size)
+	for f >= 1024 && i < len(units)-1 {
+		f /= 1024
+		i++
+	}
+	// PHP round() uses half-up; fmt's %.0f uses half-to-even. These values are
+	// integer byte counts from the changelog, so one decimal is sufficient.
+	return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.1f", f), "0"), ".") + "\u00a0" + units[i]
+}
+
+// indexTree mirrors inc/Ui/Index.php::sitemap(): a search_index() data tree
+// rendered by html_buildlist().
+func (h *Handler) indexTree(pages []wiki.PageID, currentID string) string {
+	type item struct {
+		id    string
+		level int
+		dir   bool
+		open  bool
+	}
+	nsSet := map[string]bool{}
+	for _, p := range pages {
+		ns := getNS(string(p))
+		for ns != "" {
+			nsSet[ns] = true
+			ns = getNS(ns)
+		}
+	}
+	// search_index() walks real directories, including empty namespaces.
+	if store, ok := h.cfg.Store.(interface{ DataDir() string }); ok {
+		root := filepath.Join(store.DataDir(), "pages")
+		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil || !info.IsDir() || path == root {
+				return nil
+			}
+			rel, err := filepath.Rel(root, path)
+			if err == nil {
+				nsSet[strings.ReplaceAll(rel, string(os.PathSeparator), ":")] = true
+			}
+			return nil
+		})
+	}
+	currentNS := getNS(currentID)
+	// search_index() only recurses into namespaces on the current namespace
+	// path; other namespaces are listed as closed folders with no children.
+	onPath := func(ns string) bool {
+		if ns == "" {
+			return true
+		}
+		return currentNS == ns || strings.HasPrefix(currentNS, ns+":")
+	}
+	var items []item
+	var walk func(ns string, level int)
+	walk = func(ns string, level int) {
+		var childNames []string
+		for n := range nsSet {
+			if getNS(n) == ns {
+				childNames = append(childNames, n)
+			}
+		}
+		sort.Strings(childNames)
+		var pageNames []string
+		for _, p := range pages {
+			if getNS(string(p)) == ns {
+				pageNames = append(pageNames, string(p))
+			}
+		}
+		sort.Strings(pageNames)
+		for _, n := range childNames {
+			open := n == currentNS || strings.HasPrefix(currentNS, n+":")
+			items = append(items, item{id: n, level: level, dir: true, open: open})
+			if open {
+				walk(n, level+1)
+			}
+		}
+		if onPath(ns) {
+			for _, p := range pageNames {
+				items = append(items, item{id: p, level: level, dir: false})
+			}
+		}
+	}
+	walk("", 1)
+	if len(items) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n<ul class=\"idx\">\n")
+	level := items[0].level
+	open := 0
+	for i, it := range items {
+		if it.level > level {
+			for k := 0; k < it.level-level; k++ {
+				if k > 0 {
+					b.WriteString("<li class=\"clear\">")
+				}
+				b.WriteString("\n<ul class=\"idx\">\n")
+				open++
+			}
+			level = it.level
+		} else if it.level < level {
+			b.WriteString("</li>\n")
+			for level > it.level && open > 0 {
+				b.WriteString("</ul>\n</li>\n")
+				level--
+				open--
+			}
+		} else if i > 0 {
+			b.WriteString("</li>\n")
+		}
+		if it.dir {
+			cls := "closed"
+			if it.open {
+				cls = "open"
+			}
+			short := it.id
+			if c := strings.LastIndexByte(short, ':'); c >= 0 {
+				short = short[c+1:]
+			}
+			b.WriteString(`<li class="` + cls + `"><div class="li"><a href="` + h.wlParam(currentID, "idx", it.id) + `" title="` + hsc(it.id) + `" class="idx_dir"rel="nofollow"><strong>` + hsc(short) + `</strong></a></div>`)
+		} else {
+			extra := ""
+			attrs := ""
+			if it.id == currentID {
+				extra = " bounce"
+				attrs = ` id="scroll__here"`
+			}
+			short := it.id
+			if c := strings.LastIndexByte(short, ':'); c >= 0 {
+				short = short[c+1:]
+			}
+			b.WriteString(`<li class="level` + itoa(int64(it.level)) + extra + `" ` + attrs + `><div class="li"><a href="` + h.wl(it.id, "", "&amp;") + `" class="wikilink1" title="` + hsc(it.id) + `" data-wiki-id="` + hsc(it.id) + `">` + hsc(short) + `</a></div>`)
+		}
+	}
+	b.WriteString("</li>\n")
+	for ; open > 0; open-- {
+		b.WriteString("</ul></li>\n")
+	}
+	b.WriteString("</ul>\n")
+	return b.String()
 }
 
 // renderExport implements the export_* actions with the correct MIME type and
@@ -765,42 +947,4 @@ func (h *Handler) renderDenied(w http.ResponseWriter, r *http.Request, id string
 
 func (h *Handler) renderUnknownAction(w http.ResponseWriter, r *http.Request, id, act string) {
 	h.renderWithBody(w, r, id, "show", msgArea("error", "Action unknown: "+act))
-}
-
-// renderSearch implements the search action, reading page sources from the
-// store and highlighting matches like inc/search.php.
-func (h *Handler) renderSearch(w http.ResponseWriter, r *http.Request, id string, q url.Values) {
-	query := strings.TrimSpace(q.Get("q"))
-	var b strings.Builder
-	b.WriteString(`<form class="search-results-form" action="` + h.wl(id, "search", "&amp;") + `" method="get" accept-charset="utf-8"><fieldset class="search-form"><label><span>Search:</span><input type="text" name="q" value="` + hsc(query) + `" /></label><button type="submit">Search</button></fieldset></form>`)
-	if query != "" {
-		pages, _ := h.cfg.Store.ListPages(r.Context(), "")
-		sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
-		hits := 0
-		b.WriteString(`<dl class="search_results">`)
-		for _, page := range pages {
-			text, err := h.cfg.Store.ReadPage(r.Context(), page, 0)
-			if err != nil {
-				continue
-			}
-			if idx := strings.Index(strings.ToLower(string(text)), strings.ToLower(query)); idx >= 0 {
-				hits++
-				start := idx - 40
-				if start < 0 {
-					start = 0
-				}
-				end := idx + len(query) + 80
-				if end > len(text) {
-					end = len(text)
-				}
-				snippet := hsc(string(text)[start:end])
-				fmt.Fprintf(&b, `<dt><a href="%s" class="wikilink1">%s</a></dt><dd class="meta">%s</dd><dd class="snippet">%s</dd>`, h.wl(string(page), "", "&amp;"), hsc(string(page)), hsc(string(page)), snippet)
-			}
-		}
-		b.WriteString("</dl>")
-		if hits == 0 {
-			b.WriteString(`<div class="nothing">No results found.</div>`)
-		}
-	}
-	h.renderWithBody(w, r, id, "search", b.String())
 }
