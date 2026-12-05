@@ -63,6 +63,20 @@ func (h *Handler) login(r *http.Request, user, pass string) (bool, *http.Request
 }
 
 func (h *Handler) loginWith(a wiki.Auth, r *http.Request, user, pass string) (bool, *http.Request, error) {
+	// Prefer the HTTP-aware entry point: it attaches the ResponseWriter so
+	// the auth backend can emit the real encrypted DokuWiki cookie.
+	type loginHTTP interface {
+		LoginContextHTTP(context.Context, http.ResponseWriter, *http.Request, string, string) (context.Context, bool, error)
+	}
+	if h.responseWriter != nil {
+		if lc, ok := a.(loginHTTP); ok {
+			ctx, ok, err := lc.LoginContextHTTP(r.Context(), h.responseWriter, r, user, pass)
+			if ok && err == nil {
+				r = r.WithContext(ctx)
+			}
+			return ok, r, err
+		}
+	}
 	if lc, ok := a.(interface {
 		LoginContext(context.Context, string, string) (context.Context, bool, error)
 	}); ok {

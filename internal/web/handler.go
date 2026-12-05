@@ -25,6 +25,9 @@ type Handler struct {
 	cfg     Config
 	baseURL string // absolute base URL used for this request
 	siteURL string // absolute wiki root URL used for this request
+	// responseWriter is the current request's writer, passed to auth's
+	// HTTP-aware login helper so it can set the encrypted cookie.
+	responseWriter http.ResponseWriter
 }
 
 // NewHandler creates a web handler. cfg.Store and cfg.Renderer are required.
@@ -92,6 +95,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hh := *h
 	hh.baseURL = h.cfg.BaseURL
 	hh.siteURL = h.cfg.SiteURL
+	hh.responseWriter = w
 	if hh.baseURL == "" {
 		hh.baseURL = requestURL(r, h.basePath())
 	}
