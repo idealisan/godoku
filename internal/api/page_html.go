@@ -78,6 +78,19 @@ func apiPageHTML(body string) string {
 	return body
 }
 
+// apiFootnotesStartAtOne mirrors PHP's static footnote counter for the
+// getPageHTML call: a fresh request renders with a renderer whose counter
+// starts at 1. The shared parser keeps a process-wide counter, so reset it
+// when the renderer supports it.
+func apiFootnotesStartAtOne(s *Server) {
+	if s == nil || s.Renderer == nil {
+		return
+	}
+	if p, ok := s.Renderer.(interface{ SetFootnoteStart(int) }); ok {
+		p.SetFootnoteStart(0)
+	}
+}
+
 var reFootnoteID = regexp.MustCompile(`(fn__|fnt__)(\d+)`)
 
 // renumberFootnotes remaps footnote ids to a contiguous 1-based sequence in

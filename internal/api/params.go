@@ -71,7 +71,7 @@ var legacyPHPFunctionNames = map[string]string{
 	"wiki.getRecentChanges": "legacyGetRecentChanges",
 	"wiki.getRecentMediaChanges": "legacyGetRecentMediaChanges", "wiki.aclCheck": "legacyAclCheck",
 	"wiki.putAttachment": "legacyPutAttachment", "wiki.deleteAttachment": "legacyDeleteAttachment",
-	"wiki.getAttachment": "legacyGetAttachment", "wiki.getAttachmentInfo": "legacyGetAttachmentInfo",
+	"wiki.getAttachment": "legacyGetAttachment", "wiki.getAttachmentInfo": "legacygetAttachmentInfo",
 	"dokuwiki.getXMLRPCAPIVersion": "legacyGetXMLRPCAPIVersion",
 	"wiki.getRPCVersionSupported":  "legacyGetRPCVersionSupported",
 }

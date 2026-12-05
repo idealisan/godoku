@@ -640,11 +640,16 @@ func sLegacyGetPageVersions(ctx context.Context, args []Value) (Value, error) {
 }
 
 func sListLinks(ctx context.Context, args []Value) (Value, error) {
-	links, err := sGetPageLinks(ctx, args)
+	// PHP's LegacyApiCore::legacyListLinks() indexes the Link response
+	// objects as arrays, which throws:
+	//   Cannot use object of type dokuwiki\Remote\Response\Link as array
+	// Api::call() turns that Throwable into fault -32603.
+	_, err := sGetPageLinks(ctx, args)
 	if err != nil {
 		return Nil(), err
 	}
-	return links, nil
+	return Nil(), &RemoteError{Code: faultInternal,
+		Message: "Cannot use object of type dokuwiki\\Remote\\Response\\Link as array"}
 }
 
 func sLegacyGetRecentChanges(ctx context.Context, args []Value) (Value, error) {

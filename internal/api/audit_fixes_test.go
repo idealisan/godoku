@@ -14,9 +14,150 @@ import (
 	"time"
 
 	"github.com/idealisan/godoku/internal/auth"
+	"github.com/idealisan/godoku/internal/parser"
 	"github.com/idealisan/godoku/internal/storage"
 	"github.com/idealisan/godoku/internal/wiki"
 )
+
+// Audit round 4 regressions, all verified against the PHP reference.
+func TestAuditRound4Regressions(t *testing.T) {
+	// F-01: useacl=1 returns a bool; useacl=0 returns int 0.
+	s := testServer(t)
+	s.Config.UseACL = true
+	s.Auth = &authStub{}
+	ctx := withServer(context.Background(), s)
+	var v Value
+	var err error
+	for _, method := range []string{"core.login", "dokuwiki.login"} {
+		v, err = s.call(ctx, method, []Value{String("john"), String("secret")})
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		if v.kind != kindBool || !v.Bool() {
+			t.Errorf("%s: success result = %v, want bool true", method, v)
+		}
+	}
+	v, err = s.call(ctx, "core.login", []Value{String("john"), String("wrong")})
+	if err != nil || v.kind != kindBool || v.Bool() {
+		t.Errorf("core.login failure = %v, %v, want bool false", v, err)
+	}
+	s.Config.UseACL = false
+	v, err = s.call(ctx, "core.login", []Value{String("john"), String("secret")})
+	if err != nil || v.kind != kindInt || v.phpInt() != 0 {
+		t.Errorf("core.login noacl = %v, %v, want int 0", v, err)
+	}
+	wire := doXML(t, s, xmlRequest(t, "core.login", String("john"), String("secret")))
+	if !strings.Contains(wire.Body.String(), "<int>0</int>") {
+		t.Errorf("noacl XML result: %s", wire.Body.String())
+	}
+	s.Config.UseACL = true
+	s.Auth = &authStub{}
+	wire = doXML(t, s, xmlRequest(t, "core.login", String("john"), String("secret")))
+	if !strings.Contains(wire.Body.String(), "<boolean>1</boolean>") {
+		t.Errorf("login XML result: %s", wire.Body.String())
+	}
+	jsonRec := doJSON(t, s, `{"jsonrpc":"2.0","method":"core.login","params":["john","secret"],"id":1}`, "/lib/exe/jsonrpc.php")
+	if !strings.Contains(jsonRec.Body.String(), `"result":true`) {
+		t.Errorf("login JSON result: %s", jsonRec.Body.String())
+	}
+
+	// F-03: PHP does not trim the Content-Type before comparing.
+	ctReq := httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php",
+		strings.NewReader(xmlRequest(t, "wiki.getRPCVersionSupported")))
+	ctReq.Header.Set("Content-Type", " text/xml ")
+	ctRec := httptest.NewRecorder()
+	s.ServeHTTP(ctRec, ctReq)
+	if !strings.Contains(ctRec.Body.String(), "-32606") {
+		t.Errorf("untrimmed Content-Type fault: %s", ctRec.Body.String())
+	}
+	ctReq = httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php",
+		strings.NewReader(xmlRequest(t, "wiki.getRPCVersionSupported")))
+	ctReq.Header.Set("Content-Type", "text/xml; charset=UTF-8")
+	ctRec = httptest.NewRecorder()
+	s.ServeHTTP(ctRec, ctReq)
+	if strings.Contains(ctRec.Body.String(), "-32606") {
+		t.Errorf("charset Content-Type rejected: %s", ctRec.Body.String())
+	}
+
+	// F-04: a methodResponse root is -32600, genuine bad XML is -32700.
+	for _, tc := range []struct{ body, code string }{
+		{`<?xml version="1.0"?><methodResponse><params><param><value><string>x</string></value></param></params></methodResponse>`, "-32600"},
+		{`<?xml version="1.0"?><fault><value><struct/></value></fault>`, "-32600"},
+		{`<?xml version="1.0"?><methodCall><methodName>x</methodName>`, "-32700"},
+		{`<?xml version="1.0"?><foo/>`, "-32700"},
+	} {
+		rec := doXML(t, s, tc.body)
+		if !strings.Contains(rec.Body.String(), tc.code) {
+			t.Errorf("root %q: want %s, got %s", tc.body[:40], tc.code, rec.Body.String())
+		}
+	}
+
+	// F-05: ArgumentCountError uses the PHP method name spelling.
+	_, err = s.call(ctx, "wiki.getAttachmentInfo", nil)
+	if re, ok := err.(*RemoteError); !ok || re.Code != faultBadParams ||
+		!strings.Contains(re.Message, "legacygetAttachmentInfo()") {
+		t.Errorf("getAttachmentInfo missing args = %v", err)
+	}
+
+	// F-06: PHP appends charset=UTF-8 to text/* response headers.
+	rec := doXML(t, s, xmlRequest(t, "wiki.getRPCVersionSupported"))
+	if got := rec.Header().Get("Content-Type"); got != "text/xml;charset=UTF-8" {
+		t.Errorf("XML-RPC Content-Type = %q", got)
+	}
+	jrec := doJSON(t, s, `{"jsonrpc":"2.0","method":"wiki.getRPCVersionSupported","id":1}`, "/lib/exe/jsonrpc.php")
+	if got := jrec.Header().Get("Content-Type"); got != "application/json" {
+		t.Errorf("JSON-RPC Content-Type = %q", got)
+	}
+
+	// D#11: wiki.listLinks reproduces PHP's fault.
+	_, err = s.call(ctx, "wiki.listLinks", []Value{String("wiki:syntax")})
+	if re, ok := err.(*RemoteError); !ok || re.Code != faultInternal ||
+		re.Message != "Cannot use object of type dokuwiki\\Remote\\Response\\Link as array" {
+		t.Errorf("listLinks error = %v", err)
+	}
+}
+
+// D#3: getPageHTML output matches the PHP reference byte for byte (golden
+// captured via the real wiki.getPageHTML call with matching base URLs).
+func TestGetPageHTMLPHPGolden(t *testing.T) {
+	want, err := os.ReadFile(filepath.Join("testdata", "php_getpagehtml.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := refDataDir(t)
+	store, err := storage.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parser.New(parser.DefaultConfig())
+	rc := wiki.DefaultRenderContext()
+	rc.PageID = "wiki:dokuwiki"
+	const base = "/private/var/folders/9t/jm7npmm14xv53q_d_ctxpzh00000gn/T/opencode/"
+	rc.BaseURL = base
+	rc.SiteURL = base
+	rc.PageExists = func(id wiki.PageID) bool { ok, _ := store.PageExists(context.Background(), id, 0); return ok }
+	text, err := store.ReadPage(context.Background(), "wiki:dokuwiki", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := p.Render(context.Background(), rc, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := apiPageHTML(rendered.Body)
+	if got != string(want) {
+		t.Errorf("getPageHTML mismatch: got %d bytes, want %d bytes", len(got), len(want))
+		for i := 0; i < len(got) && i < len(want); i++ {
+			if got[i] != want[i] {
+				t.Errorf("first diff at %d: got %q want %q", i, got[i:min(i+160, len(got))], want[i:min(i+160, len(want))])
+				break
+			}
+		}
+		if len(got) > len(want) {
+			t.Errorf("extra tail: %q", got[len(want):min(len(got), len(want)+200)])
+		}
+	}
+}
 
 // F02 / D-9: missing required parameters must produce a -32602 fault with
 // PHP's ArgumentCountError message on both transports.
