@@ -54,6 +54,7 @@ func main() {
 	flag.IntVar(&cfg.Recent, "recent", cfg.Recent, "number of recent changes shown (PHP $conf['recent'])")
 	flag.BoolVar(&cfg.UseHeading, "useheading", cfg.UseHeading, "use a page's first heading as its display name (PHP $conf['useheading'])")
 	flag.IntVar(&cfg.Sitemap, "sitemap", cfg.Sitemap, "sitemap generation interval in days, 0 disables (PHP $conf['sitemap'])")
+	flag.StringVar(&cfg.FeedType, "feed-type", cfg.FeedType, "feed type for feed.php (rss, rss1, rss2, atom, atom1)")
 	flag.Parse()
 
 	if *addr == "" {

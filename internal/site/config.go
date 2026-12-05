@@ -109,6 +109,8 @@ type Config struct {
 	// Google sitemap (PHP default 0 = disabled). When 0 the sitemap action's
 	// link omits rel="nofollow" on the start page, matching PHP.
 	Sitemap int
+	// FeedType mirrors $conf['rss_type'] (PHP default "rss1").
+	FeedType string
 	// TCSSeed / TJQuerySeed override the CSS/JS cache seeds in templates.
 	// Empty means derived from the assets (PHP default).
 	TCSSeed     string
@@ -201,6 +203,7 @@ func Default() Config {
 		Recent:       20,
 		UseHeading:   false,
 		Sitemap:      0,
+		FeedType:     "rss1",
 	}
 }
 
