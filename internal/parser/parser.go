@@ -17,6 +17,8 @@ var (
 	reFileClose = regexp.MustCompile(`</file>`)
 	reListItem  = regexp.MustCompile(`^( {2,}|\t+)([\-\*])(.*)$`)
 	reTableRow  = regexp.MustCompile(`^[\^|]`)
+	// info/syntax.php registers the special pattern ~~INFO:\w+~~.
+	reInfoMacro = regexp.MustCompile(`~~INFO:(\w+)~~`)
 )
 
 // Parser renders DokuWiki markup to XHTML.
@@ -277,6 +279,8 @@ func dispatchOne(r *xhtmlRenderer, c instruction) {
 		}
 	case "rss":
 		r.rss(c.stringArg(0), rssArg(c.argAny(1)))
+	case "info":
+		r.infoPlugin(c.stringArg(0))
 	case "rawhtml":
 		r.doc.WriteString(c.stringArg(0))
 	case "eol", "document_start", "document_end":
@@ -413,8 +417,10 @@ func (p *Parser) parseBlocks(src string, ip *inlineParser) []instruction {
 				continue
 			}
 		}
-		if text == "~~INFO:syntaxplugins~~" {
-			out = append(out, call("rawhtml", ln.pos, phpReferenceInfoPlugin))
+		// ~~INFO:…~~ is a substitution plugin (info/syntax.php). Handle the
+		// whole family instead of emitting a hardcoded plugin-list snapshot.
+		if m := reInfoMacro.FindStringSubmatch(text); m != nil && strings.TrimSpace(text) == m[0] {
+			out = append(out, call("info", ln.pos, strings.ToLower(m[1])))
 			out = append(out, call("eol", ln.end))
 			i++
 			continue

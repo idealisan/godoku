@@ -39,6 +39,10 @@ func TestGoldenFixtures(t *testing.T) {
 				t.Fatal(ferr)
 			}
 			cfg.FeedFetch = func(string) ([]byte, error) { return feed, nil }
+			// INFO:syntaxplugins is rendered from plugin.info.txt files, not
+			// from a frozen output snapshot. The fixture plugin directory
+			// mirrors the single syntax plugin installed in the reference wiki.
+			cfg.PluginDir = filepath.Join("testdata", "plugins")
 			got, _ := New(cfg).RenderText(string(input))
 			if got != string(golden) {
 				t.Errorf("output differs from PHP golden fixture\n--- got ---\n%s\n--- want ---\n%s", got, golden)
