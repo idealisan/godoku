@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/idealisan/godoku/internal/storage"
+	"github.com/idealisan/godoku/internal/wiki"
 )
 
 // renderSearch mirrors inc/Action/Search.php + inc/Ui/Search.php output for
@@ -36,7 +37,16 @@ func (h *Handler) renderSearch(w http.ResponseWriter, r *http.Request, id string
 		h.renderWithBody(w, r, id, "search", b.String())
 		return
 	}
-	b.WriteString(h.searchForm(id, query))
+	// PHP derives the namespace selector options from the actual fulltext
+	// results (Ui\Search::getAdditionalNamespacesFromResults). Pass the same
+	// hit list used for the result body so the form matches PHP exactly.
+	var hits []wiki.SearchHit
+	if s, ok := h.cfg.Store.(interface {
+		Search(context.Context, string) ([]wiki.SearchHit, error)
+	}); ok {
+		hits, _ = s.Search(r.Context(), query)
+	}
+	b.WriteString(h.searchForm(id, query, hits))
 	b.WriteString(h.searchResults(r.Context(), query))
 	h.renderWithBody(w, r, id, "search", b.String())
 }
@@ -85,7 +95,7 @@ func searchCreateLink(h *Handler, query string) string {
 
 // searchForm reproduces Ui\Search::getSearchFormHTML() and its advanced
 // options for a simple query without namespace, time or sort parameters.
-func (h *Handler) searchForm(id, query string) string {
+func (h *Handler) searchForm(id, query string, hits []wiki.SearchHit) string {
 	enc := func(s string) string { return url.QueryEscape(s) }
 	link := func(label, qvalue string) string {
 		href := "/doku.php?id=" + wlEncode(id) + "&do=search&sf=1&q=" + qvalue
@@ -103,9 +113,37 @@ func (h *Handler) searchForm(id, query string) string {
 	b.WriteString(`<li >` + link("Ends with", "%2A"+qesc) + `</li>`)
 	b.WriteString(`<li >` + link("Contains", "%2A"+qesc+"%2A") + `</li>`)
 	b.WriteString(`</ul></div>`)
-	// Namespace selector (no base namespace; results add @wiki).
+	// Namespace selector: PHP Ui\Search::getAdditionalNamespacesFromResults()
+	// derives options from the actual hits, taking the first namespace level.
+	namespaces := map[string]int{}
+	for _, hit := range hits {
+		ns := getNS(string(hit.ID))
+		if ns == "" {
+			continue
+		}
+		first := strings.IndexByte(ns, ':')
+		sub := ns
+		if first >= 0 {
+			sub = ns[:first]
+		}
+		namespaces[sub]++
+	}
 	b.WriteString(`<div class="toggle" aria-haspopup="true"><div class="current">Any namespace</div><ul aria-expanded="false"><li >Any namespace</li>`)
-	b.WriteString(`<li >` + link("wiki <bdi>(1)</bdi>", qesc+"%20%40wiki") + `</li>`)
+	// Sort::ksort then arsort in PHP (count desc, name asc on ties).
+	nsList := make([]string, 0, len(namespaces))
+	for ns := range namespaces {
+		nsList = append(nsList, ns)
+	}
+	sort.Slice(nsList, func(i, j int) bool {
+		if namespaces[nsList[i]] != namespaces[nsList[j]] {
+			return namespaces[nsList[i]] > namespaces[nsList[j]]
+		}
+		return nsList[i] < nsList[j]
+	})
+	for _, ns := range nsList {
+		label := hsc(ns) + fmt.Sprintf(" <bdi>(%d)</bdi>", namespaces[ns])
+		b.WriteString(`<li >` + link(label, qesc+"%20%40"+enc(ns)) + `</li>`)
+	}
 	b.WriteString(`</ul></div>`)
 	// Date selector.
 	b.WriteString(`<div class="toggle" aria-haspopup="true"><div class="current">Any time</div><ul aria-expanded="false"><li class="active">Any time</li>`)

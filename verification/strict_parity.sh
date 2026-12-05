@@ -57,7 +57,7 @@ go build -o "$T/godoku" ./cmd/godoku || exit 2
 "$T/godoku" -addr 127.0.0.1:29099 -data "$T/php/data" -assets "$T/php" \
   -metadir "$T/php/data/meta" -start start \
   -site-url http://127.0.0.1:29100/ -base-url / \
-  -salt "$(cat "$T/php/data/meta/_htcookiesalt2")" \
+  -salt "$(cat "$T/php/data/meta/_htcookiesalt2")"$'\n' \
   -remote -remote-user '' >"$T/go.log" 2>&1 &
 GO_PID=$!
 sleep 2
