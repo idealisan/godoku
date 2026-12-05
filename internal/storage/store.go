@@ -674,6 +674,34 @@ func (s *Store) DeleteMedia(ctx context.Context, id string, edit wiki.PageEdit) 
 	return s.appendMediaChangelog(entry)
 }
 
+// ListMediaRevisions returns the changelog entries for a media file, newest
+// first, mirroring MediaChangeLog::getRevisions()/getRevisionInfo().
+func (s *Store) ListMediaRevisions(ctx context.Context, id string) ([]wiki.MediaRevision, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	cleaned := CleanIDWithConfig(id, s.cfg)
+	if cleaned == "" {
+		return nil, errEmptyID
+	}
+	base, err := s.mediaMetaPath(wiki.PageID(cleaned))
+	if err != nil {
+		return nil, err
+	}
+	entries, err := readChangesAt(base + ".changes")
+	if err != nil {
+		return nil, err
+	}
+	revs := make([]wiki.MediaRevision, 0, len(entries))
+	for _, e := range entries {
+		revs = append(revs, wiki.MediaRevision{
+			Rev: e.Date, Time: e.Date, User: e.User,
+			Sum: e.Summary, Size: e.SizeChange, Type: e.Type,
+		})
+	}
+	return revs, nil
+}
+
 // Lock creates data/locks/<md5(id)>.lock and returns an idempotent unlocker.
 func (s *Store) Lock(ctx context.Context, id wiki.PageID) (wiki.UnlockFunc, error) {
 	if err := checkCtx(ctx); err != nil {
@@ -825,23 +853,17 @@ func (s *Store) writeAttic(id wiki.PageID, rev int64, text []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return &PathError{Op: "mkdir", Path: filepath.Dir(path), Err: err}
 	}
-	// PHP uses gzopen(..., "wb9") which emits a gzip stream with mtime=0 and
-	// an empty FNAME. Go's gzip.Writer does the same by default.
-	var buf bytes.Buffer
-	w, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	// PHP uses gzopen(..., "wb9") which emits a specific zlib deflate stream
+	// (Z_SYNC_FLUSH from gzwrite, Z_FINISH from gzclose) and a fixed gzip
+	// header. phpGzipCompress reproduces those bytes exactly.
+	compressed, err := phpGzipCompress(text)
 	if err != nil {
-		return err
-	}
-	if _, err := w.Write(text); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
 		return err
 	}
 	// AtticPathWithConfig already appends ".gz" for the default compression.
 	base := strings.TrimSuffix(strings.TrimSuffix(path, ".gz"), ".bz2")
 	gzPath := base + ".gz"
-	if err := atomicWrite(gzPath, buf.Bytes(), 0o644); err != nil {
+	if err := atomicWrite(gzPath, compressed, 0o644); err != nil {
 		return err
 	}
 	t := time.Unix(rev, 0)
@@ -910,6 +932,11 @@ func (s *Store) readChanges(id wiki.PageID) ([]ChangesEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readChangesAt(path)
+}
+
+// readChangesAt reads a changelog file and returns entries newest first.
+func readChangesAt(path string) ([]ChangesEntry, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
