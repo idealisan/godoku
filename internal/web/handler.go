@@ -195,9 +195,18 @@ func (h *Handler) servePage(w http.ResponseWriter, r *http.Request) {
 }
 
 // action implements act_clean() (inc/actions.php) plus the request-level
-// overrides PHP honours before the ActionRouter runs.
+// overrides PHP honours before the ActionRouter runs. PHP reads the action
+// from $_REQUEST, which includes POST fields; a form button named do[save]
+// (extracted by Input::extract()) must therefore be honoured too (D#5).
 func (h *Handler) action(r *http.Request, q url.Values, id string) (string, string) {
 	act := q.Get("do")
+	if act == "" {
+		// ParseForm is cheap for GET and populates r.PostForm for POST. PHP's
+		// Input object reads $_POST before the router extracts do[...] keys.
+		if err := r.ParseForm(); err == nil {
+			act = postAction(r.PostForm)
+		}
+	}
 	if act == "" {
 		act = r.Header.Get("X-DokuWiki-Do")
 	}
@@ -206,6 +215,25 @@ func (h *Handler) action(r *http.Request, q url.Values, id string) (string, stri
 	}
 	act = actClean(act)
 	return act, id
+}
+
+// postAction extracts the "do" action from POST fields the way PHP's
+// Input::extract('do') does: a plain do=value, or the first key of do[...]
+// (e.g. a submit button named do[save]).
+func postAction(form url.Values) string {
+	if v := form.Get("do"); v != "" {
+		return v
+	}
+	for key := range form {
+		if strings.HasPrefix(key, "do[") && strings.HasSuffix(key, "]") {
+			name := key[len("do[") : len(key)-1]
+			if name == "0" {
+				return form.Get(key)
+			}
+			return name
+		}
+	}
+	return ""
 }
 
 // actClean is exported for tests and mirrors PHP's act_clean() exactly.
@@ -259,6 +287,11 @@ func (h *Handler) serveCleanPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if act == "" {
+		if err := r.ParseForm(); err == nil {
+			act = postAction(r.PostForm)
+		}
+	}
+	if act == "" {
 		act = "show"
 	}
 	act = actClean(act)
@@ -291,7 +324,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, act, id strin
 	}
 
 	switch act {
-	case "show", "redirect", "export_xhtmlbody":
+	case "show", "redirect":
 		h.renderPage(w, r, id, "show")
 	case "source", "edit", "preview", "save", "cancel", "draftdel", "draft", "recover", "revert", "conflict", "locked", "check":
 		h.renderEditAction(w, r, act, id)
@@ -299,7 +332,7 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, act, id strin
 		h.renderHistoryAction(w, r, act, id, q)
 	case "index", "recent", "sitemap":
 		h.renderSiteAction(w, r, act, id, q)
-	case "export_xhtml", "export_raw", "export_odt", "export_pdf":
+	case "export_xhtml", "export_xhtmlbody", "export_raw", "export_odt", "export_pdf":
 		h.renderExport(w, r, act, id, q)
 	case "login", "logout", "register", "resendpwd", "profile", "profile_delete", "subscribe", "authtoken", "admin":
 		h.renderUserAction(w, r, act, id)
@@ -353,7 +386,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act str
 	} else {
 		body = missingPageBody(id)
 	}
-	editor, filePath := h.pageInfo(ctx, id, found, modTime)
+	editor, filePath, lockedBy := h.pageInfo(ctx, id, found, modTime)
 	crumbs := h.breadcrumbs(r, id, found, title)
 	sidebarID := h.sidebarExists(ctx, id)
 	hasSidebar := sidebarID != ""
@@ -374,6 +407,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act str
 		rev:         r.URL.Query().Get("rev"),
 		loggedIn:    principal.User != "",
 		principal:   principal,
+		sectok:      h.securityToken(r),
 		hasSidebar:  hasSidebar,
 		showSidebar: hasSidebar && act == "show",
 		sidebarBody: sidebarBody,
@@ -385,6 +419,7 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act str
 		modified:    modTime,
 		editor:      editor,
 		filePath:    filePath,
+		lockedBy:    lockedBy,
 		crumbs:      crumbs,
 		now:         h.cfg.Now(),
 		cssSeed:     h.cssSeed(),
@@ -468,10 +503,10 @@ func (h *Handler) readPage(ctx context.Context, id string, rev int64) (string, t
 
 // pageInfo returns the editor and file path shown in docInfo. PHP reads the
 // author from the changelog; a missing author is shown as "(external edit)".
-func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.Time) (editor, filePath string) {
+func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.Time) (editor, filePath, lockedBy string) {
 	filePath = strings.ReplaceAll(id, ":", "/") + ".txt"
 	if !found {
-		return "", filePath
+		return "", filePath, ""
 	}
 	_ = mod
 	// Derive the editor from page metadata. wiki.Store.PageInfo does not
@@ -496,16 +531,65 @@ func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.
 	if editor == "" {
 		editor = "(external edit)"
 	}
-	return editor, filePath
+	// PHP's tpl_pageinfo() prints the lock owner when checklock() finds a
+	// lock file. Read it via the optional wiki.Store extension (F-07).
+	if locker, ok := h.cfg.Store.(interface {
+		IsLocked(context.Context, wiki.PageID) (bool, error)
+	}); ok {
+		if locked, err := locker.IsLocked(ctx, wiki.PageID(id)); err == nil && locked {
+			lockedBy = h.lockOwner(id)
+			if lockedBy == "" {
+				lockedBy = "unknown"
+			}
+		}
+	}
+	return editor, filePath, lockedBy
+}
+
+// lockOwner reads the first line of the page's lock file (PHP checklock()
+// returns the IP/user stored there). Stores that do not expose a data
+// directory cannot provide the owner and yield an empty string.
+func (h *Handler) lockOwner(id string) string {
+	store, ok := h.cfg.Store.(interface{ DataDir() string })
+	if !ok || store.DataDir() == "" {
+		return ""
+	}
+	path, err := storage.LockPathWithConfig(store.DataDir(), storage.PageID(id), h.cfg.IDConfig)
+	if err != nil {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	owner := strings.SplitN(string(data), "\n", 2)[0]
+	return strings.TrimSpace(owner)
 }
 
 // breadcrumbCookieName mirrors PHP's DOKU_COOKIE constant:
-// 'DW' . md5(DOKU_REL). Using the canonical cookie namespace keeps the
-// trace separate from other applications on the same host.
-func (h *Handler) breadcrumbCookieName() string {
+// 'DW' . md5(DOKU_REL . ($conf['securecookie'] ? SERVER_PORT : ”))
+// (inc/init.php). securecookie defaults to 1, so the server port is part of
+// the cookie namespace (D#6).
+func (h *Handler) breadcrumbCookieName(r *http.Request) string {
 	rel := h.cfg.CookieDir
 	if rel == "" {
 		rel = h.basePath()
+	}
+	if r != nil {
+		port := r.URL.Port()
+		if port == "" {
+			if i := strings.LastIndexByte(r.Host, ':'); i >= 0 && !strings.HasSuffix(r.Host, "]") {
+				port = r.Host[i+1:]
+			}
+		}
+		if port == "" {
+			if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+		rel += port
 	}
 	return "DW" + md5Seed(rel)
 }
@@ -516,7 +600,7 @@ func (h *Handler) breadcrumbCookieName() string {
 // escaped it twice, which made every subsequent request lose the history.
 func (h *Handler) breadcrumbs(r *http.Request, id string, found bool, title string) []string {
 	var crumbs []string
-	if c, err := r.Cookie(h.breadcrumbCookieName()); err == nil {
+	if c, err := r.Cookie(h.breadcrumbCookieName(r)); err == nil {
 		if decoded, err := url.QueryUnescape(c.Value); err == nil {
 			_ = json.Unmarshal([]byte(decoded), &crumbs)
 		}
@@ -543,13 +627,13 @@ func (h *Handler) breadcrumbs(r *http.Request, id string, found bool, title stri
 
 // setBreadcrumbCookie stores the whole visit history, so the next request can
 // reconstruct the trace without losing earlier pages.
-func (h *Handler) setBreadcrumbCookie(w http.ResponseWriter, crumbs []string, now time.Time) {
+func (h *Handler) setBreadcrumbCookie(w http.ResponseWriter, r *http.Request, crumbs []string, now time.Time) {
 	raw, err := json.Marshal(crumbs)
 	if err != nil {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: h.breadcrumbCookieName(), Value: url.QueryEscape(string(raw)),
+		Name: h.breadcrumbCookieName(r), Value: url.QueryEscape(string(raw)),
 		Path: h.basePath(), Expires: now.Add(1 * 365 * 24 * time.Hour),
 		SameSite: http.SameSiteLaxMode, HttpOnly: true,
 	})
@@ -558,9 +642,12 @@ func (h *Handler) setBreadcrumbCookie(w http.ResponseWriter, crumbs []string, no
 func (h *Handler) handlerError(w http.ResponseWriter, r *http.Request, err error) {
 	if h.cfg.HandlerError != nil {
 		h.cfg.HandlerError(w, r, err)
-	} else {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	// Production responses must not echo internal errors: storage errors can
+	// contain absolute filesystem paths. Callers that need diagnostics can
+	// install Config.HandlerError.
+	http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 }
 
 // phpTseed mirrors inc/template.php: md5($updateVersion . concat(filemtime of
@@ -689,7 +776,7 @@ func (h *Handler) writeTemplate(w http.ResponseWriter, r *http.Request, model te
 	w.Header().Set("Vary", "Cookie")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	if model.exists {
-		h.setBreadcrumbCookie(w, model.crumbs, h.cfg.Now())
+		h.setBreadcrumbCookie(w, r, model.crumbs, h.cfg.Now())
 	}
 	_, _ = w.Write(h.render(model))
 }
@@ -706,7 +793,8 @@ func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act
 		cfg: h.cfg, baseURL: h.baseURL, siteURL: h.siteURL, act: act,
 		pageID: id, title: id, body: body,
 		rev: r.URL.Query().Get("rev"), loggedIn: principal.User != "", principal: principal,
-		now: h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
+		sectok: h.securityToken(r),
+		now:    h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Vary", "Cookie")

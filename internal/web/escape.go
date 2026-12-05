@@ -63,7 +63,18 @@ func wlEncode(s string) string {
 	return b.String()
 }
 
+// maxPageIDBytes bounds the ID length accepted from a request. A page ID is
+// used as a filesystem path segment by the store; accepting arbitrarily long
+// IDs lets a single request turn into an ENAMETOOLONG error (HTTP 500 with a
+// leaked absolute path). PHP has no explicit limit, so we clamp to a value
+// well above any real page name: the request then resolves to a missing page
+// and renders normally with HTTP 200 (F-09).
+const maxPageIDBytes = 255
+
 // cleanID delegates to storage's PHP-compatible cleanID implementation.
 func (h *Handler) cleanID(id string) string {
+	if len(id) > maxPageIDBytes {
+		id = id[:maxPageIDBytes]
+	}
 	return storage.CleanIDWithConfig(id, h.cfg.IDConfig)
 }

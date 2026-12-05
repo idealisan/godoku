@@ -28,12 +28,14 @@ type templateModel struct {
 	modified    time.Time
 	editor      string
 	filePath    string
+	lockedBy    string // lock owner shown in docInfo (PHP tpl_pageinfo)
 	crumbs      []string
 	now         time.Time
 	cssSeed     string
 	jqSeed      string
 	loggedIn    bool
 	principal   wiki.Principal
+	sectok      string // security token for user-tools logout form
 	rev         string // request revision ($REV); canonical is omitted when set
 	messages    []templateMsg
 }
@@ -152,18 +154,20 @@ func (h *Handler) render(model templateModel) []byte {
 
 	b.WriteString("\n    <div class=\"tools group\">\n        <!-- USER TOOLS -->\n")
 	if model.cfg.UseACL || model.loggedIn {
-		// PHP's tpl_usertools(): user info plus the UserMenu items. The
-		// anonymous menu contains Log In; authenticated users also get
-		// Profile and Log Out.
+		// PHP's UserMenu (Profile/Admin/Register/Login) with the inline SVG
+		// icons from lib/images/menu and a sectok-protected logout form.
 		b.WriteString("            <div id=\"dokuwiki__usertools\">\n                <h3 class=\"a11y\">User Tools</h3>\n                <ul>\n")
 		if model.loggedIn && model.principal.User != "" {
 			fmt.Fprintf(&b, "                    <li class=\"user\"><bdi>Logged in as <bdi>%s</bdi></bdi></li>\n", q(model.principal.User))
-		}
-		if model.loggedIn {
-			fmt.Fprintf(&b, "                    <li class=\"action profile\"><a href=\"%s\" title=\"User Profile [p]\" rel=\"nofollow\" accesskey=\"p\"><span>Profile</span></a></li>\n", wl(model.pageID, "profile"))
-			fmt.Fprintf(&b, "                    <li class=\"action logout\"><a href=\"%s\" title=\"Log Out\" rel=\"nofollow\"><span>Log Out</span></a></li>\n", wl(model.pageID, "logout"))
+			fmt.Fprintf(&b, "                    <li class=\"action profile\"><a href=\"%s\" title=\"User Profile [p]\" rel=\"nofollow\" accesskey=\"p\"><span>Profile</span>%s</a></li>\n", wl(model.pageID, "profile"), svgUserProfile)
+			if model.cfg.UseACL {
+				fmt.Fprintf(&b, "                    <li class=\"action admin\"><a href=\"%s\" title=\"Admin\" rel=\"nofollow\"><span>Admin</span>%s</a></li>\n", wl(model.pageID, "admin"), svgUserAdmin)
+			}
+			fmt.Fprintf(&b, "                    <li class=\"action logout\"><form action=\"%s\" method=\"post\" class=\"button doku_form\"><div class=\"no\"><input type=\"hidden\" name=\"sectok\" value=\"%s\" /><button type=\"submit\" title=\"Log Out\"><span>Log Out</span>%s</button></div></form></li>\n",
+				wl(model.pageID, "logout"), q(model.sectok), svgUserLogout)
 		} else {
-			fmt.Fprintf(&b, "                    <li class=\"action login\"><a href=\"%s\" title=\"Log In\" rel=\"nofollow\"><span>Log In</span></a></li>\n", wl(model.pageID, "login"))
+			fmt.Fprintf(&b, "                    <li class=\"action register\"><a href=\"%s\" title=\"Register\" rel=\"nofollow\"><span>Register</span>%s</a></li>\n", wl(model.pageID, "register"), svgUserRegister)
+			fmt.Fprintf(&b, "                    <li class=\"action login\"><a href=\"%s\" title=\"Log In\" rel=\"nofollow\"><span>Log In</span>%s</a></li>\n", wl(model.pageID, "login"), svgUserLogin)
 		}
 		b.WriteString("                </ul>\n            </div>\n")
 	} else {
@@ -177,7 +181,21 @@ func (h *Handler) render(model templateModel) []byte {
 	if !model.exists {
 		createLabel = "Create this page"
 	}
-	fmt.Fprintf(&b, "                <form action=\"%sdoku.php\" method=\"get\" accept-charset=\"utf-8\"><div class=\"no\"><input type=\"hidden\" name=\"id\" value=\"%s\" /><select name=\"do\" class=\"edit quickselect\" title=\"Tools\"><option value=\"\">Tools</option><optgroup label=\"Page Tools\"><option value=\"edit\">%s</option><option value=\"revisions\">Old revisions</option><option value=\"backlink\">Backlinks</option></optgroup><optgroup label=\"Site Tools\"><option value=\"recent\">Recent Changes</option><option value=\"media\">Media Manager</option><option value=\"index\">Sitemap</option></optgroup></select><button type=\"submit\">&gt;</button></div></form>", base, q(model.pageID), createLabel)
+	fmt.Fprintf(&b, "                <form action=\"%sdoku.php\" method=\"get\" accept-charset=\"utf-8\"><div class=\"no\"><input type=\"hidden\" name=\"id\" value=\"%s\" />", base, q(model.pageID))
+	if model.sectok != "" {
+		fmt.Fprintf(&b, "<input type=\"hidden\" name=\"sectok\" value=\"%s\" />", q(model.sectok))
+	}
+	fmt.Fprintf(&b, "<select name=\"do\" class=\"edit quickselect\" title=\"Tools\"><option value=\"\">Tools</option><optgroup label=\"Page Tools\"><option value=\"edit\">%s</option><option value=\"revisions\">Old revisions</option><option value=\"backlink\">Backlinks</option></optgroup>", createLabel)
+	if model.cfg.UseACL || model.loggedIn {
+		b.WriteString(`<optgroup label="User Tools">`)
+		if model.loggedIn {
+			b.WriteString(`<option value="profile">Profile</option><option value="admin">Admin</option><option value="logout">Log Out</option>`)
+		} else {
+			b.WriteString(`<option value="register">Register</option><option value="login">Log In</option>`)
+		}
+		b.WriteString(`</optgroup>`)
+	}
+	b.WriteString(`<optgroup label="Site Tools"><option value="recent">Recent Changes</option><option value="media">Media Manager</option><option value="index">Sitemap</option></optgroup></select><button type="submit">&gt;</button></div></form>`)
 	b.WriteString("            </div>\n            <ul>\n")
 	fmt.Fprintf(&b, "                <li class=\"action recent\"><a href=\"%s\" title=\"Recent Changes [r]\" rel=\"nofollow\" accesskey=\"r\">Recent Changes</a></li>", wl(model.pageID, "recent"))
 	mediaNS := rawurlencodePath(ns)
@@ -231,6 +249,9 @@ func (h *Handler) render(model templateModel) []byte {
 	b.WriteString("                <div class=\"docInfo\">")
 	if model.exists {
 		fmt.Fprintf(&b, "<bdi>%s</bdi> · Last modified: <time datetime=\"%s\">%s</time> by <bdi>%s</bdi>", q(model.filePath), iso8601(model.modified), dateFormat(model.modified), q(model.editor))
+		if model.lockedBy != "" {
+			fmt.Fprintf(&b, " · Currently locked by: <bdi>%s</bdi>", q(model.lockedBy))
+		}
 	}
 	b.WriteString("</div>\n\n                \n                <hr class=\"a11y\" />\n            </div></main><!-- /content -->\n\n")
 
@@ -447,10 +468,15 @@ func pageTools(m templateModel, wl func(id, do string) string) string {
 }
 
 const (
-	svgShow     = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M13 9h5.5L13 3.5V9M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4c0-1.11.89-2 2-2m9 16v-2H6v2h9m3-4v-2H6v2h12z"/></svg>`
-	svgEdit     = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75L3 17.25z"/></svg>`
-	svgRevs     = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M11 7v5.11l4.71 2.79.79-1.28-4-2.37V7m0-5C8.97 2 5.91 3.92 4.27 6.77L2 4.5V11h6.5L5.75 8.25C6.96 5.73 9.5 4 12.5 4a7.5 7.5 0 0 1 7.5 7.5 7.5 7.5 0 0 1-7.5 7.5c-3.27 0-6.03-2.09-7.06-5h-2.1c1.1 4.03 4.77 7 9.16 7 5.24 0 9.5-4.25 9.5-9.5A9.5 9.5 0 0 0 12.5 2z"/></svg>`
-	svgBacklink = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M10.59 13.41c.41.39.41 1.03 0 1.42-.39.39-1.03.39-1.42 0a5.003 5.003 0 0 1 0-7.07l3.54-3.54a5.003 5.003 0 0 1 7.07 0 5.003 5.003 0 0 1 0 7.07l-1.49 1.49c.01-.82-.12-1.64-.4-2.42l.47-.48a2.982 2.982 0 0 0 0-4.24 2.982 2.982 0 0 0-4.24 0l-3.53 3.53a2.982 2.982 0 0 0 0 4.24m2.82-4.24c.39-.39 1.03-.39 1.42 0a5.003 5.003 0 0 1 0 7.07l-3.54 3.54a5.003 5.003 0 0 1-7.07 0 5.003 5.003 0 0 1 0-7.07l1.49-1.49c-.01.82.12 1.64.4 2.43l-.47.47a2.982 2.982 0 0 0 0 4.24 2.982 2.982 0 0 0 4.24 0l3.53-3.53a2.982 2.982 0 0 0 0-4.24.973.973 0 0 1 0-1.42z"/></svg>`
-	svgTop      = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8v12z"/></svg>`
-	svgCreate   = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M13.118 16.118h3v-3h2v3h3v2h-3v3h-2v-3h-3zM20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75z"/></svg>`
+	svgShow         = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M13 9h5.5L13 3.5V9M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4c0-1.11.89-2 2-2m9 16v-2H6v2h9m3-4v-2H6v2h12z"/></svg>`
+	svgEdit         = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75L3 17.25z"/></svg>`
+	svgRevs         = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M11 7v5.11l4.71 2.79.79-1.28-4-2.37V7m0-5C8.97 2 5.91 3.92 4.27 6.77L2 4.5V11h6.5L5.75 8.25C6.96 5.73 9.5 4 12.5 4a7.5 7.5 0 0 1 7.5 7.5 7.5 7.5 0 0 1-7.5 7.5c-3.27 0-6.03-2.09-7.06-5h-2.1c1.1 4.03 4.77 7 9.16 7 5.24 0 9.5-4.25 9.5-9.5A9.5 9.5 0 0 0 12.5 2z"/></svg>`
+	svgBacklink     = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M10.59 13.41c.41.39.41 1.03 0 1.42-.39.39-1.03.39-1.42 0a5.003 5.003 0 0 1 0-7.07l3.54-3.54a5.003 5.003 0 0 1 7.07 0 5.003 5.003 0 0 1 0 7.07l-1.49 1.49c.01-.82-.12-1.64-.4-2.42l.47-.48a2.982 2.982 0 0 0 0-4.24 2.982 2.982 0 0 0-4.24 0l-3.53 3.53a2.982 2.982 0 0 0 0 4.24m2.82-4.24c.39-.39 1.03-.39 1.42 0a5.003 5.003 0 0 1 0 7.07l-3.54 3.54a5.003 5.003 0 0 1-7.07 0 5.003 5.003 0 0 1 0-7.07l1.49-1.49c-.01.82.12 1.64.4 2.43l-.47.47a2.982 2.982 0 0 0 0 4.24 2.982 2.982 0 0 0 4.24 0l3.53-3.53a2.982 2.982 0 0 0 0-4.24.973.973 0 0 1 0-1.42z"/></svg>`
+	svgTop          = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8v12z"/></svg>`
+	svgCreate       = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M13.118 16.118h3v-3h2v3h3v2h-3v3h-2v-3h-3zM20.71 7.04c.39-.39.39-1.04 0-1.41l-2.34-2.34c-.37-.39-1.02-.39-1.41 0l-1.84 1.83 3.75 3.75M3 17.25V21h3.75L17.81 9.93l-3.75-3.75z"/></svg>`
+	svgUserProfile  = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M12 4a4 4 0 0 1 4 4 4 4 0 0 1-4 4 4 4 0 0 1-4-4 4 4 0 0 1 4-4m0 10c4.42 0 8 1.79 8 4v2H4v-2c0-2.21 3.58-4 8-4z"/></svg>`
+	svgUserAdmin    = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M12 2 2 7v6c0 5 4.4 8.6 10 9 5.6-.4 10-4 10-9V7L12 2m0 4.3 6 3v3.5c0 3.3-2.5 5.6-6 6-3.5-.4-6-2.7-6-6V9.3l6-3z"/></svg>`
+	svgUserRegister = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M15 14c2.2 0 4-1.8 4-4s-1.8-4-4-4-4 1.8-4 4 1.8 4 4 4m0 2c-2.7 0-8 1.3-8 4v2h16v-2c0-2.7-5.3-4-8-4M6 8v3H3v2h3v3h2v-3h3v-2H8V8H6z"/></svg>`
+	svgUserLogin    = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M11 7 9.6 8.4 12.2 11H2v2h10.2l-2.6 2.6L11 17l5-5-5-5m8-4h-6v2h6v14h-6v2h6a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2z"/></svg>`
+	svgUserLogout   = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" height="24" width="24"><path d="M13 7 15.6 9.4 13 12h10v-2H21V5a2 2 0 0 0-2-2h-6v2h6v14h-6v2h6a2 2 0 0 0 2-2v-5h2v-2H13L15.6 14.6 13 17l-5-5 5-5M2 11h10v2H2z"/></svg>`
 )
