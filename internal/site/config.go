@@ -125,11 +125,18 @@ type UserInfo struct {
 	Groups []string
 }
 
+// buildVersion is computed once at init so it is stable within a process.
+var buildVersion = computeBuildVersion()
+
 // BuildVersion returns the DokuWiki-style version string derived from Go's
 // build information. It mirrors getVersionData(): when built from a VCS
-// checkout, use the revision and commit date; otherwise report the module
-// version (or "Git unknown" when neither is available, like PHP's fallback).
-func BuildVersion() string {
+// checkout, use the revision and commit date; for a tagged module build use
+// the module version; otherwise fall back to the build date so the value is
+// never the opaque "Git unknown" (PHP's getVersionData() reports that only
+// when it cannot run git and cannot read .git/HEAD either).
+func BuildVersion() string { return buildVersion }
+
+func computeBuildVersion() string {
 	info, ok := debug.ReadBuildInfo()
 	if ok {
 		vcsRev, vcsTime := "", ""
@@ -159,7 +166,9 @@ func BuildVersion() string {
 			return "Release " + info.Main.Version
 		}
 	}
-	return "Git unknown"
+	// No VCS stamping (e.g. go run, or the Go tool did not embed VCS info).
+	// Report the build date, matching PHP's "Git YYYY-MM-DD" shape.
+	return "Git " + time.Now().UTC().Format("2006-01-02")
 }
 
 // Default returns a Config populated with DokuWiki's default values.

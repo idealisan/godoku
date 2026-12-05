@@ -268,6 +268,7 @@ func TestEndToEndRemoteUserLoggedInPage(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.UseACL = true
 	cfg.Superuser = "admin"
+	cfg.ACLFile = filepath.Join("testdata", "acl.auth.php")
 	srv := serve(t, cfg)
 
 	req := httptest.NewRequest(http.MethodGet, "/doku.php?id=wiki:welcome", nil)
@@ -298,6 +299,7 @@ func TestEndToEndRemoteUserLoggedInPage(t *testing.T) {
 	}
 	cfg.DataDir = dataDir
 	cfg.UsersFile = usersFile
+	cfg.ACLFile = filepath.Join("testdata", "acl.auth.php")
 	cfg.RelNofollow = true
 	srv = serve(t, cfg)
 	xml := `<?xml version="1.0"?><methodCall><methodName>dokuwiki.createUser</methodName><params>` +
