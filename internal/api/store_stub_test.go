@@ -142,7 +142,7 @@ func (m *memStore) ReadMeta(context.Context, wiki.PageID) (wiki.Metadata, error)
 
 func (m *memStore) WriteMeta(context.Context, wiki.PageID, wiki.Metadata, bool) error { return nil }
 
-func (m *memStore) ReadMedia(_ context.Context, id string) ([]byte, error) {
+func (m *memStore) ReadMedia(_ context.Context, id string, _ int64) ([]byte, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	data, ok := m.media[id]
@@ -176,7 +176,7 @@ func (m *memStore) ListMedia(_ context.Context, _ string) ([]string, error) {
 	return ids, nil
 }
 
-func (m *memStore) MediaInfo(_ context.Context, id string) (wiki.MediaInfo, error) {
+func (m *memStore) MediaInfo(_ context.Context, id string, _ int64) (wiki.MediaInfo, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if info, ok := m.mediaIn[id]; ok {
@@ -190,6 +190,29 @@ func (m *memStore) MediaInfo(_ context.Context, id string) (wiki.MediaInfo, erro
 
 func (m *memStore) Lock(_ context.Context, id wiki.PageID) (wiki.UnlockFunc, error) {
 	return func() error { return nil }, nil
+}
+
+func (m *memStore) DeleteMedia(_ context.Context, id string, _ wiki.PageEdit) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.media, id)
+	delete(m.mediaIn, id)
+	return nil
+}
+
+func (m *memStore) IsLocked(context.Context, wiki.PageID) (bool, error) { return false, nil }
+func (m *memStore) ForceUnlock(context.Context, wiki.PageID) error      { return nil }
+func (m *memStore) Search(_ context.Context, query string) ([]wiki.SearchHit, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	q := strings.ToLower(query)
+	var hits []wiki.SearchHit
+	for id, text := range m.pages {
+		if strings.Contains(strings.ToLower(text), q) {
+			hits = append(hits, wiki.SearchHit{ID: id, Score: strings.Count(strings.ToLower(text), q), Title: string(id)})
+		}
+	}
+	return hits, nil
 }
 
 var _ wiki.Store = (*memStore)(nil)

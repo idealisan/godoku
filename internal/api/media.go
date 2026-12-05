@@ -75,11 +75,11 @@ func sListMedia(ctx context.Context, args []Value) (Value, error) {
 				continue
 			}
 		}
-		info, err := s.Store.MediaInfo(ctx, id)
+		info, err := s.Store.MediaInfo(ctx, id, 0)
 		if err != nil || !info.Exists {
 			continue
 		}
-		data, _ := s.Store.ReadMedia(ctx, id)
+		data, _ := s.Store.ReadMedia(ctx, id, 0)
 		hash := ""
 		if withHash {
 			sum := md5.Sum(data)
@@ -103,12 +103,11 @@ func sGetMedia(ctx context.Context, args []Value) (Value, error) {
 	if len(args) > 1 {
 		rev = args[1].phpInt()
 	}
-	_ = rev
 	id, err := checkMedia(ctx, s, args[0].phpString(), 1)
 	if err != nil {
 		return Nil(), err
 	}
-	data, err := s.Store.ReadMedia(ctx, id)
+	data, err := s.Store.ReadMedia(ctx, id, rev)
 	if err != nil {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
 	}
@@ -127,20 +126,19 @@ func sGetMediaInfo(ctx context.Context, args []Value) (Value, error) {
 	if len(args) > 1 {
 		rev = args[1].phpInt()
 	}
-	_ = rev
 	withHash := len(args) > 3 && args[3].phpBool()
 	author := len(args) > 2 && args[2].phpBool()
 	id, err := checkMedia(ctx, s, args[0].phpString(), 1)
 	if err != nil {
 		return Nil(), err
 	}
-	info, err := s.Store.MediaInfo(ctx, id)
+	info, err := s.Store.MediaInfo(ctx, id, rev)
 	if err != nil || !info.Exists {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
 	}
 	hash := ""
 	if withHash {
-		data, _ := s.Store.ReadMedia(ctx, id)
+		data, _ := s.Store.ReadMedia(ctx, id, rev)
 		sum := md5.Sum(data)
 		hash = hex.EncodeToString(sum[:])
 	}
@@ -161,7 +159,7 @@ func sGetMediaUsage(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), err
 	}
-	info, err := s.Store.MediaInfo(ctx, id)
+	info, err := s.Store.MediaInfo(ctx, id, 0)
 	if err != nil || !info.Exists {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
 	}
@@ -198,7 +196,7 @@ func sGetMediaHistory(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), err
 	}
-	info, err := s.Store.MediaInfo(ctx, id)
+	info, err := s.Store.MediaInfo(ctx, id, 0)
 	if err != nil || !info.Exists {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
 	}
@@ -260,7 +258,7 @@ func sSaveMedia(ctx context.Context, args []Value) (Value, error) {
 	if len(data) == 0 {
 		return Nil(), &RemoteError{Code: 235, Message: "Empty file given"}
 	}
-	info, err := s.Store.MediaInfo(ctx, id)
+	info, err := s.Store.MediaInfo(ctx, id, 0)
 	if err == nil && info.Exists && !overwrite {
 		return Bool(false), nil
 	}
@@ -283,9 +281,13 @@ func sDeleteMedia(ctx context.Context, args []Value) (Value, error) {
 	if err != nil {
 		return Nil(), err
 	}
-	info, err := s.Store.MediaInfo(ctx, id)
+	info, err := s.Store.MediaInfo(ctx, id, 0)
 	if err != nil || !info.Exists {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
+	}
+	edit := editMetadata(ctx, s, "", false)
+	if err := s.Store.DeleteMedia(ctx, id, edit); err != nil {
+		return Nil(), &RemoteError{Code: 236, Message: "Failed to delete media: " + err.Error()}
 	}
 	return Bool(true), nil
 }

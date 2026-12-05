@@ -446,11 +446,11 @@ func TestMediaReadWriteInfo(t *testing.T) {
 	if err := s.WriteMedia(ctx, "wiki:logo.png", []byte("PNG"), wiki.PageEdit{Timestamp: 1700000000}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := s.ReadMedia(ctx, "wiki:logo.png")
+	data, err := s.ReadMedia(ctx, "wiki:logo.png", 0)
 	if err != nil || string(data) != "PNG" {
 		t.Fatalf("ReadMedia = %q, %v", data, err)
 	}
-	info, err := s.MediaInfo(ctx, "wiki:logo.png")
+	info, err := s.MediaInfo(ctx, "wiki:logo.png", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

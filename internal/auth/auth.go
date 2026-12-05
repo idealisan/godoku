@@ -9,6 +9,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"unicode"
 
@@ -371,3 +372,22 @@ func containsString(haystack []string, needle string) bool {
 	}
 	return false
 }
+
+// CreateUser is not supported by this Auth instance: the configuration only
+// carries user profiles (name/email/groups), no password or auth backend.
+func (a *Auth) CreateUser(context.Context, string, string, string, string, string) error {
+	return errors.New("auth: user creation not supported by this backend")
+}
+
+// DeleteUsers is not supported by this Auth instance.
+func (a *Auth) DeleteUsers(context.Context, []string) ([]string, error) {
+	return nil, errors.New("auth: user deletion not supported by this backend")
+}
+
+// Login cannot validate credentials without a password backend.
+func (a *Auth) Login(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+// Logoff is a no-op: the principal is supplied per request via context.
+func (a *Auth) Logoff(context.Context) error { return nil }
