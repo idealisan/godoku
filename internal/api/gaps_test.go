@@ -20,18 +20,16 @@ import (
 // available; otherwise the same assertions run against an in-memory store.
 func TestMediaRevision(t *testing.T) {
 	_, thisFile, _, _ := runtime.Caller(0)
-	goldenPath := filepath.Join(filepath.Dir(thisFile), "..", "..", "TMP", "media_rev_golden.json")
-	dir := os.Getenv("GODOKU_API_GOLDEN_DATA")
-	if dir == "" {
-		dir = "/private/var/folders/9t/jm7npmm14xv53q_d_ctxpzh00000gn/T/opencode/godoku-api-golden/data"
-	}
+	base := filepath.Dir(thisFile)
+	goldenPath := filepath.Join(base, "testdata", "media_rev_golden.json")
+	dir := tempGoldenData(t)
 	data, gerr := os.ReadFile(goldenPath)
 	if gerr != nil {
-		t.Skipf("media revision golden not present: %v", gerr)
+		t.Fatalf("committed media revision golden missing: %v", gerr)
 	}
 	matches, _ := filepath.Glob(filepath.Join(dir, "media_attic", "wiki", "test-upload.*.png"))
 	if len(matches) == 0 {
-		t.Skip("media attic golden not available")
+		t.Fatal("committed media attic golden data missing")
 	}
 	var golden struct {
 		Info        map[string]any `json:"info"`

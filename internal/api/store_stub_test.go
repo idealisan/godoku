@@ -251,6 +251,18 @@ func (m *memStore) ForceUnlock(_ context.Context, id wiki.PageID) error {
 	return nil
 }
 
+func (m *memStore) ListMediaRevisions(_ context.Context, id string) ([]wiki.MediaRevision, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	byRev := m.mediaRev[id]
+	out := make([]wiki.MediaRevision, 0, len(byRev))
+	for rev, data := range byRev {
+		out = append(out, wiki.MediaRevision{Rev: rev, Time: rev, User: "john", Size: int64(len(data)), Type: "E"})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Rev < out[j].Rev })
+	return out, nil
+}
+
 // Search implements a minimal case-insensitive fulltext search for tests.
 func (m *memStore) Search(ctx context.Context, query string) ([]wiki.SearchHit, error) {
 	ids, err := m.ListPages(ctx, "")

@@ -16,6 +16,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	user, present := userFromRequest(r)
 	ctx = withRequest(ctx, user, present)
 	if s.Auth != nil {
+		// F11: use the same principal source as the rest of the application.
+		// RestorePrincipalFromRequest decrypts the DokuWiki auth cookie (and
+		// falls back to the REMOTE_USER header), so API and web layer agree
+		// on who is logged in and which groups they belong to.
+		ctx = auth.WithPrincipal(ctx, s.Auth.RestorePrincipalFromRequest(r))
 		ctx = auth.WithHTTPContext(ctx, w, r)
 	}
 	switch {
@@ -45,13 +50,15 @@ func userFromRequest(r *http.Request) (string, bool) {
 // writeRPCResponse emits PHP's standard HTTP headers (Connection, Date and
 // Content-Length) and the body. PHP's IXR::output() sets these explicitly.
 func writeRPCResponse(w http.ResponseWriter, r *http.Request, status int, contentType string, body []byte) {
-	if status != 0 {
-		w.WriteHeader(status)
-	}
+	// All headers must be set before WriteHeader: Go snapshots them when the
+	// status line is written, so setting them afterwards silently drops them.
 	w.Header().Set("Connection", "close")
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Date", currentHTTPTime())
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	if status != 0 {
+		w.WriteHeader(status)
+	}
 	_, _ = w.Write(body)
 }
 

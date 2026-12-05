@@ -71,12 +71,34 @@ to be byte-for-byte compatible for the cases covered by the golden tests.
    patterns with Go's `regexp` (`i`, `m`, `s`, `U`, `u`); invalid patterns are
    treated as "no match", exactly like PHP's `@preg_match()`.
 
+## Audit B+D API fixes
+
+- F02/D-9: `Server.call()` validates required argument counts from method
+  metadata and returns PHP's `ArgumentCountError` message with code -32602.
+- F01/F04: `whoAmI` and the admin gate use `wiki.Auth` (`UserInfo`, `IsAdmin`,
+  `IsManager`) rather than empty `Config` fields.
+- F06: `dokuwiki.createUser` joins array `groups` with commas.
+- F05: RPC headers are written before `WriteHeader`; verified with a real
+  `httptest.NewServer` and raw socket header assertions.
+- F07: `core.getMediaHistory` reads real `Store.ListMediaRevisions` entries.
+- F08: `core.getPageHistory` honours `first`.
+- F09: `core.getPage` returns `pageTemplate()` for missing pages.
+- F11: API requests seed the principal via `Auth.RestorePrincipalFromRequest`.
+- F13/F14: PHP-generated goldens and fixture data are committed under
+  `testdata/`; end-to-end tests use `server.NewServer` with real auth/storage.
+- F15: changelog IP / recent-changes perms and size come from real data.
+- D-3: `getPageHTML` drops TOC and section-edit buttons, keeps EDIT comments,
+  and renumbers footnotes from 1.
+- D-6: `getPagelist(ns='', depth=0)` reads `data/index/page.idx`.
+
 ## Remaining differences
 
 1. **Backlinks / media usage.** These API methods still derive results from
    page source limited to pages with a `.indexed` marker, rather than from
    DokuWiki's metadata index. They match the bundled reference data but may
-   differ with plugins or stale metadata.
+   differ with plugins or stale metadata. The `core.getPageLinks` /
+   backlinks golden cases are therefore excluded from the byte-for-byte
+   golden comparison (documented in the test).
 2. **Media upload collision handling.** `saveMedia` does not implement
    DokuWiki's upload hooks (file extension checks, `media_save()` rename
    policy, size limits). It decodes base64 and writes via `wiki.Store`.
