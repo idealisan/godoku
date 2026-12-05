@@ -82,7 +82,9 @@
  6. **订阅/令牌状态为进程内存**：`wiki.Store`/`wiki.Auth` 没有订阅与令牌的
     持久化接口，POST 会在当前进程产生真实状态变化与确认消息，但不写入
     `data/meta/*.subscribers` 或用户配置文件。
- 7. **静态资源细节**：CSS/JS 压缩子集、404 体与 Content-Type charset 已对齐
-    PHP；GIF trailer (`0x3b`) 正确。跨包 `internal/adapters/integration_test.go`
+ 7. **静态资源细节**：`manifest.php` 与 `taskrunner.php` 已在 fix5/integration
+    做到与 PHP 逐字节一致；`css.php` 现解析 style.ini 的 `@ini_*` 变量、去掉
+    `;;`、做基本空白压缩与相邻规则合并，输出约 132 KB（PHP 约 106 KB），
+    仍非逐字节一致。跨包 `internal/adapters/integration_test.go`
     仍使用 `reLock` 归一化锁指示器字段（本轮只改 `internal/web/**`，需由
     协调者在其他分支移除）。

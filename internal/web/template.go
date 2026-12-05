@@ -56,10 +56,18 @@ func (h *Handler) render(model templateModel) []byte {
 	if act == "" {
 		act = "show"
 	}
+	isDetail := act == "detail"
 
 	b.WriteString("<!DOCTYPE html>\n")
 	fmt.Fprintf(&b, "<html lang=\"%s\" dir=\"%s\" class=\"no-js\">\n<head>\n", q(model.cfg.Lang), q(model.cfg.Direction))
-	fmt.Fprintf(&b, "    <meta charset=\"utf-8\" />\n    <title>%s [%s]</title>\n", q(model.title), stripTags(model.cfg.Title))
+	fmt.Fprintf(&b, "    <meta charset=\"utf-8\" />\n")
+	if isDetail {
+		// lib/tpl/dokuwiki/detail.php uses a multi-line <title> with the
+		// media headline and indented [WikiTitle] on its own line.
+		fmt.Fprintf(&b, "    <title>\n        %s        [%s]\n    </title>\n", q(model.title), stripTags(model.cfg.Title))
+	} else {
+		fmt.Fprintf(&b, "    <title>%s [%s]</title>\n", q(model.title), stripTags(model.cfg.Title))
+	}
 
 	// tpl_metaheaders() — order is significant, see inc/template.php.
 	fmt.Fprintf(&b, "    <meta name=\"generator\" content=\"DokuWiki\"/>\n")
@@ -67,7 +75,10 @@ func (h *Handler) render(model templateModel) []byte {
 	// PHP: robots are index,follow only when the page is old enough and
 	// visible; newly edited pages are noindex,nofollow.
 	robots := "noindex,nofollow"
-	if act == "show" && model.exists {
+	if isDetail {
+		// tpl_metaheaders(): DOKU_MEDIADETAIL forces index,follow.
+		robots = "index,follow"
+	} else if act == "show" && model.exists {
 		if time.Since(model.modified) >= model.cfg.IndexDelay {
 			robots = "index,follow"
 		}
@@ -75,8 +86,11 @@ func (h *Handler) render(model templateModel) []byte {
 		robots = "noindex,follow"
 	}
 	fmt.Fprintf(&b, "<meta name=\"robots\" content=\"%s\"/>\n", robots)
-	keywords := strings.ReplaceAll(model.pageID, ":", ",")
-	fmt.Fprintf(&b, "<meta name=\"keywords\" content=\"%s\"/>\n", q(keywords))
+	if !isDetail {
+		// keywords are only emitted for $ACT in {show, export_xhtml}.
+		keywords := strings.ReplaceAll(model.pageID, ":", ",")
+		fmt.Fprintf(&b, "<meta name=\"keywords\" content=\"%s\"/>\n", q(keywords))
+	}
 	fmt.Fprintf(&b, "<link rel=\"search\" type=\"application/opensearchdescription+xml\" href=\"%slib/exe/opensearch.php\" title=\"%s\"/>\n", base, q(model.cfg.Title))
 	fmt.Fprintf(&b, "<link rel=\"start\" href=\"%s\"/>\n", base)
 	fmt.Fprintf(&b, "<link rel=\"contents\" href=\"%s\" title=\"Sitemap\"/>\n", wl(model.pageID, "index"))

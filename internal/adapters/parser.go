@@ -77,13 +77,21 @@ func (r *ParserRenderer) Render(ctx context.Context, rc wiki.RenderContext, text
 	base.SetFootnoteStart(1)
 	if r.Store != nil {
 		store := r.Store
-		// Production media-existence resolver: the parser's hardcoded media
-		// table is only a golden-fixture fallback and must never override a
-		// real resolver. Injecting a non-nil func also disables the hardcoded
-		// size fallback in the parser renderer.
-		base.SetMediaExists(func(id string) bool {
+		// Production media resolver: the parser's hardcoded media table is
+		// only a golden-fixture fallback and must never override a real
+		// resolver. A single MediaInfo lookup feeds both existence and size;
+		// injecting both also disables the hardcoded size fallback.
+		mediaInfo := func(id string) (wiki.MediaInfo, bool) {
 			info, err := store.MediaInfo(ctx, id, 0)
-			return err == nil && info.Exists
+			return info, err == nil && info.Exists
+		}
+		base.SetMediaExists(func(id string) bool {
+			_, ok := mediaInfo(id)
+			return ok
+		})
+		base.SetMediaSize(func(id string) (int64, bool) {
+			info, ok := mediaInfo(id)
+			return info.Size, ok
 		})
 	}
 	page, err := base.Render(ctx, filled, text)

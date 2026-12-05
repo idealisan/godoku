@@ -26,7 +26,7 @@ type Config struct {
 	AssetsDir string
 	// PluginDir is the path to lib/plugins, used by the ~~INFO:syntaxplugins~~
 	// macro to list installed plugins. Empty derives <root>/lib/plugins from
-	// AssetsDir (which points at <root>/lib) via PluginDirPath.
+	// AssetsDir via PluginDirPath.
 	PluginDir string
 	// BaseURL is DOKU_BASE, the URL prefix of the wiki (default "/").
 	BaseURL string
@@ -285,9 +285,12 @@ func (c Config) MetaDirPath() string {
 }
 
 // PluginDirPath returns the configured plugin directory. When PluginDir is
-// empty it derives <root>/lib/plugins from AssetsDir (which points at
-// <root>/lib), matching DokuWiki's plugin locations. An empty AssetsDir
-// leaves the result empty so the parser can fall back to "no info about …".
+// empty it derives <root>/lib/plugins from AssetsDir. AssetsDir may point at
+// either <root>/lib (the documented flag value) or at <root> itself (the
+// layout used by a stock DokuWiki checkout passed to -assets); both must
+// resolve to the real plugin tree so ~~INFO:syntaxplugins~~ works without an
+// explicit -plugins flag. An empty AssetsDir leaves the result empty so the
+// parser can fall back to "no info about …".
 func (c Config) PluginDirPath() string {
 	if c.PluginDir != "" {
 		return c.PluginDir
@@ -295,5 +298,9 @@ func (c Config) PluginDirPath() string {
 	if c.AssetsDir == "" {
 		return ""
 	}
-	return filepath.Join(c.AssetsDir, "plugins")
+	root := c.AssetsDir
+	if filepath.Base(filepath.Clean(root)) != "lib" {
+		root = filepath.Join(root, "lib")
+	}
+	return filepath.Join(root, "plugins")
 }

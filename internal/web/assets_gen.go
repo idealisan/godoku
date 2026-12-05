@@ -41,6 +41,7 @@ var (
 	reSourceMap  = regexp.MustCompile(`(?m)^\s*//[#@]\s*sourceMappingURL=[^\n]*\n?`)
 	reStyleEntry = regexp.MustCompile(`^\s*([^\s=;]+)\s*=\s*(.*?)\s*$`)
 	reLessVar    = regexp.MustCompile(`@([\w-]+)`)
+	reIniVarComment = regexp.MustCompile(`@(ini_[\w-]+)`)
 	reURL        = regexp.MustCompile(`(?i)url\(\s*(['"]?)([^'")]+)(['"]?)\)`)
 )
 
@@ -122,19 +123,31 @@ func (h *Handler) serveJQuery(w http.ResponseWriter) {
 type styleIni struct {
 	stylesheets  map[string][]string
 	replacements map[string]string
+	// iniVars maps @ini_* LESS variable names to replacement values, as
+	// declared in the trailing "; @ini_xxx" comments of style.ini's
+	// [replacements] section. PHP's CSS generator creates these variables
+	// before running Lessc.
+	iniVars map[string]string
 }
 
 func (h *Handler) loadStyleIni(tpl string) styleIni {
 	ini := styleIni{
 		stylesheets:  make(map[string][]string),
 		replacements: make(map[string]string),
+		iniVars:      make(map[string]string),
 	}
 	files := []string{"lib/tpl/" + tpl + "/style.ini", "conf/tpl/" + tpl + "/style.ini"}
 	if h.cfg.ConfDir != "" {
 		files[1] = path.Join(h.cfg.ConfDir, "tpl", tpl, "style.ini")
 	}
-	for _, rel := range files {
-		data, err := h.confFile(rel)
+	for i, rel := range files {
+		var data []byte
+		var err error
+		if i == 0 {
+			data, err = h.assetFile(rel) // lib/tpl/<tpl>/style.ini
+		} else {
+			data, err = h.confFile(rel) // conf/tpl/<tpl>/style.ini override
+		}
 		if err != nil {
 			continue
 		}
@@ -153,7 +166,12 @@ func (h *Handler) loadStyleIni(tpl string) styleIni {
 				continue
 			}
 			val := m[2]
+			// The trailing "; @ini_xxx" comment declares the LESS variable
+			// name that PHP creates for this replacement.
 			if i := strings.IndexByte(val, ';'); i >= 0 {
+				if v := reIniVarComment.FindStringSubmatch(val[i:]); v != nil {
+					ini.iniVars[v[1]] = strings.Trim(strings.TrimSpace(val[:i]), `"'`)
+				}
 				val = val[:i]
 			}
 			val = strings.Trim(strings.TrimSpace(val), `"'`)
@@ -250,9 +268,13 @@ func (h *Handler) serveCSS(w http.ResponseWriter, r *http.Request) {
 		repl[key] = val
 	}
 	css = strings.NewReplacer(pairs(repl)...).Replace(css)
-	css = compileLess(css)
+	// PHP creates `@ini_*` LESS variables from the style.ini [replacements]
+	// comments before compiling. Pass them to compileLess so usages such as
+	// `border: 1px solid @ini_border;` expand to the theme color.
+	css = compileLessWithVars(css, ini.iniVars)
 	if h.cfg.CompressCSS {
 		css = compressCSS(css)
+		css = mergeCSSRules(css)
 	}
 	if h.cfg.CSSDataURI > 0 {
 		css = embedSmallImages(css, h, h.cfg.CSSDataURI)
@@ -317,9 +339,14 @@ func (h *Handler) pluginList() []string {
 // styles: variable substitution, nested rules and @media blocks. It scans the
 // source character-by-character so multi-line selectors and declarations are
 // handled correctly.
-func compileLess(input string) string {
+func compileLess(input string) string { return compileLessWithVars(input, nil) }
+
+func compileLessWithVars(input string, extra map[string]string) string {
 	lines := strings.Split(input, "\n")
 	vars := map[string]string{}
+	for k, v := range extra {
+		vars[k] = v
+	}
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "@") && strings.Contains(t, ":") && !strings.HasPrefix(t, "@media") && !strings.HasPrefix(t, "@import") {
@@ -346,11 +373,23 @@ type cssNode struct {
 }
 
 func parseCSSNodes(input string, vars map[string]string) []cssNode {
-	// Strip comments and variable declarations first.
+	// Strip comments and variable declarations first. DokuWiki's bundled
+	// .less files use both /* */ and // comments; the latter must be removed
+	// too, or the following declaration is swallowed into a selector and its
+	// @ini_* variables never expand.
 	var b strings.Builder
 	inComment := false
+	inLineComment := false
+	inString := byte(0)
 	for i := 0; i < len(input); i++ {
 		c := input[i]
+		if inLineComment {
+			if c == '\n' {
+				inLineComment = false
+				b.WriteByte('\n')
+			}
+			continue
+		}
 		if inComment {
 			if c == '*' && i+1 < len(input) && input[i+1] == '/' {
 				inComment = false
@@ -358,8 +397,25 @@ func parseCSSNodes(input string, vars map[string]string) []cssNode {
 			}
 			continue
 		}
+		if inString != 0 {
+			b.WriteByte(c)
+			if c == inString && (i == 0 || input[i-1] != '\\') {
+				inString = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inString = c
+			b.WriteByte(c)
+			continue
+		}
 		if c == '/' && i+1 < len(input) && input[i+1] == '*' {
 			inComment = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(input) && input[i+1] == '/' {
+			inLineComment = true
 			i++
 			continue
 		}
@@ -442,9 +498,10 @@ func renderCSSNode(n cssNode) []string {
 		sel := n.selector
 		var body []string
 		for _, d := range n.decls {
+			d = strings.TrimSuffix(strings.TrimSpace(d), ";")
 			body = append(body, d+";")
 		}
-		out = append([]string{sel + " { " + strings.Join(body, " ") + " }"}, out...)
+		out = append([]string{sel + "{" + strings.Join(body, "") + "}"}, out...)
 	}
 	return out
 }
@@ -461,7 +518,10 @@ func expandDecl(s string, vars map[string]string) string {
 
 func compressCSS(s string) string {
 	// Compress whitespace and comments, but keep string contents intact.
-	var b strings.Builder
+	// PHP's CSS compressor (lessc + cssmin) emits tightly packed rules with
+	// no space before '{' / ':' and no doubled semicolons. We approximate the
+	// same shape here; full LESS semantics are out of scope.
+	b := make([]byte, 0, len(s))
 	inString := byte(0)
 	inComment := false
 	prevSpace := false
@@ -475,7 +535,7 @@ func compressCSS(s string) string {
 			continue
 		}
 		if inString != 0 {
-			b.WriteByte(c)
+			b = append(b, c)
 			if c == inString && (i == 0 || s[i-1] != '\\') {
 				inString = 0
 			}
@@ -488,7 +548,7 @@ func compressCSS(s string) string {
 		}
 		if c == '"' || c == '\'' {
 			inString = c
-			b.WriteByte(c)
+			b = append(b, c)
 			prevSpace = false
 			continue
 		}
@@ -496,17 +556,86 @@ func compressCSS(s string) string {
 			c = ' '
 		}
 		if c == ' ' {
-			if prevSpace || b.Len() == 0 {
+			if prevSpace || len(b) == 0 {
+				continue
+			}
+			// A space before '{' or after '{' is never significant; PHP's
+			// compressor drops it. Keep a single space between identifiers.
+			if i+1 < len(s) && (s[i+1] == '{' || s[i+1] == ';' || s[i+1] == '}') {
 				continue
 			}
 			prevSpace = true
-			b.WriteByte(' ')
+			b = append(b, c)
 			continue
 		}
 		prevSpace = false
-		b.WriteByte(c)
+		// Drop doubled/tripled semicolons produced by renderCSSNode.
+		if c == ';' {
+			for len(b) > 0 {
+				last := b[len(b)-1]
+				if last == ';' || last == ' ' {
+					b = b[:len(b)-1]
+					continue
+				}
+				break
+			}
+			b = append(b, c)
+			continue
+		}
+		b = append(b, c)
 	}
-	return strings.TrimSpace(b.String())
+	out := strings.TrimSpace(string(b))
+	// Remove spaces immediately after '{' and before '}'.
+	out = strings.ReplaceAll(out, "{ ", "{")
+	out = strings.ReplaceAll(out, " }", "}")
+	return out
+}
+
+// mergeCSSRules joins adjacent rules that share the same selector. Our simple
+// LESS renderer emits one rule per declaration for nested selectors, while
+// PHP's lessc merges them into a single rule. Merging adjacent duplicates
+// brings the structure (and size) much closer to PHP's compressor.
+func mergeCSSRules(css string) string {
+	re := regexp.MustCompile(`([^{}]+)\{([^{}]*)\}`)
+	matches := re.FindAllStringSubmatchIndex(css, -1)
+	if len(matches) < 2 {
+		return css
+	}
+	var b strings.Builder
+	last := 0
+	pendingSel := ""
+	pendingBody := ""
+	flush := func() {
+		if pendingSel != "" {
+			b.WriteString(pendingSel)
+			b.WriteByte('{')
+			b.WriteString(pendingBody)
+			b.WriteByte('}')
+			pendingSel, pendingBody = "", ""
+		}
+	}
+	for _, m := range matches {
+		// Preserve any text between rules (e.g. at-rules) verbatim.
+		between := css[last:m[0]]
+		if strings.TrimSpace(between) != "" {
+			flush()
+			b.WriteString(between)
+		}
+		sel := strings.TrimSpace(css[m[2]:m[3]])
+		body := css[m[4]:m[5]]
+		if sel == pendingSel {
+			pendingBody += body
+		} else {
+			flush()
+			pendingSel, pendingBody = sel, body
+		}
+		last = m[1]
+	}
+	flush()
+	if last < len(css) {
+		b.WriteString(css[last:])
+	}
+	return b.String()
 }
 
 func embedSmallImages(css string, h *Handler, maxBytes int) string {

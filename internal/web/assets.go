@@ -8,6 +8,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/idealisan/godoku/internal/phpcompat"
 )
 
 // bundledAssets contains the complete DokuWiki lib/ tree (minus the PHP
@@ -131,8 +133,18 @@ func (h *Handler) serveGenerated(w http.ResponseWriter, r *http.Request) {
 		h.serveJQuery(w)
 	case strings.HasSuffix(path, "/manifest.php"):
 		w.Header().Set("Content-Type", "application/manifest+json")
-		fmt.Fprintf(w, `{"display":"standalone","scope":%q,"name":%q,"short_name":%q,"description":"","start_url":%q,"background_color":"#fff","theme_color":%q,"icons":[{"src":%q,"sizes":"17x17 512x512","type":"image/svg+xml"}]}`,
-			h.basePath(), h.cfg.Title, h.cfg.Title, h.basePath(), h.cfg.ThemeColor, h.siteURL+"lib/exe/fetch.php?media=wiki:dokuwiki.svg")
+		// PHP json_encode() escapes forward slashes (no JSON_UNESCAPED_SLASHES
+		// flag here). phpcompat.EncodeJSON mirrors that rule, so use it for
+		// every string value rather than Go's %q.
+		jsonStr := func(s string) string { b, _ := phpcompat.EncodeJSON(s); return string(b) }
+		manifest := `{"display":"standalone","scope":` + jsonStr(h.basePath()) +
+			`,"name":` + jsonStr(h.cfg.Title) +
+			`,"short_name":` + jsonStr(h.cfg.Title) +
+			`,"description":"","start_url":` + jsonStr(h.basePath()) +
+			`,"background_color":"#fff","theme_color":` + jsonStr(h.cfg.ThemeColor) +
+			`,"icons":[{"src":` + jsonStr(h.siteURL+"lib/exe/fetch.php?media=wiki:dokuwiki.svg") +
+			`,"sizes":"17x17 512x512","type":` + jsonStr("image/svg+xml") + `}]}`
+		_, _ = w.Write([]byte(manifest))
 	case strings.HasSuffix(path, "/opensearch.php"):
 		w.Header().Set("Content-Type", "application/opensearchdescription+xml; charset=utf-8")
 		fmt.Fprintf(w, "<?xml version=\"1.0\"?>\n<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n  <ShortName>%s</ShortName>\n  <Image width=\"16\" height=\"16\" type=\"image/x-icon\">%slib/tpl/%s/images/favicon.ico</Image>\n  <Url type=\"text/html\" template=\"%sdoku.php?do=search&amp;id={searchTerms}\" />\n  <Url type=\"application/x-suggestions+json\" template=\"%slib/exe/ajax.php?call=suggestions&amp;q={searchTerms}\" />\n</OpenSearchDescription>\n",
@@ -142,9 +154,18 @@ func (h *Handler) serveGenerated(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/taskrunner.php"):
 		w.Header().Set("Content-Type", "image/gif")
 		w.Header().Set("Cache-Control", "no-cache")
-		// A minimal transparent 1x1 GIF; PHP's taskrunner emits an image/gif
-		// web bug and triggers the indexer before answering.
-		_, _ = w.Write([]byte{0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b})
+		// PHP's taskrunner web bug is a fixed 42-byte transparent 1x1 GIF.
+		// Match it byte-for-byte, including the GCE transparent-color index
+		// (0x01) and the image-data sub-block emitted by the reference.
+		_, _ = w.Write([]byte{
+			0x47, 0x49, 0x46, 0x38, 0x39, 0x61, // GIF89a
+			0x01, 0x00, 0x01, 0x00, // 1x1
+			0x80, 0x00, 0x00, // GCT flag, background color, aspect
+			0x00, 0x00, 0x00, 0xff, 0xff, 0xff, // palette entries
+			0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, // GCE
+			0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // image descriptor
+			0x02, 0x01, 0x4c, 0x00, 0x3b, // image data + terminator
+		})
 	default:
 		http.NotFound(w, r)
 	}

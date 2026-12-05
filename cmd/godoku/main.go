@@ -19,7 +19,7 @@ func main() {
 	addr := flag.String("addr", ":8080", "listen address")
 	flag.StringVar(&cfg.DataDir, "data", "data", "DokuWiki data directory (contains pages/, meta/, media/)")
 	flag.StringVar(&cfg.AssetsDir, "assets", "", "path to DokuWiki lib/ assets dir (default: embedded testdata)")
-	flag.StringVar(&cfg.PluginDir, "plugins", "", "path to lib/plugins for ~~INFO:syntaxplugins~~ (default: <assets>/plugins)")
+	flag.StringVar(&cfg.PluginDir, "plugins", "", "path to lib/plugins for ~~INFO:syntaxplugins~~ (default: <assets>/lib/plugins)")
 	flag.StringVar(&cfg.Title, "title", cfg.Title, "wiki title")
 	flag.StringVar(&cfg.Version, "version", cfg.Version, "DokuWiki version string reported by the API")
 	flag.StringVar(&cfg.BaseURL, "base-url", cfg.BaseURL, "URL prefix of the wiki (DOKU_BASE)")
