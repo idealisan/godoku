@@ -89,7 +89,15 @@ go run ./cmd/godoku \
 - 端到端测试经 cmd 的 mux 发 Web + XML-RPC/JSON-RPC 请求，逐字节比对 golden，覆盖 putPage 后的 meta/changelog、鉴权链与 clean URL。
 - CI 检出 `dokuwiki/dokuwiki` 参考仓库并设置 `GODOKU_REF_DATA`，集成测试缺数据时直接失败，不再静默跳过。
 
-各层的字节级兼容范围与尚未消除的差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`；路线图中已不再保留“全部 KNOWN_GAPS 已消除”的宣称。
+## 严格 HTML 字节一致性
+
+`internal/web/strict_parity_test.go` 提供**零归一化**的严格测试：分别为每个页面启动全新的 PHP 原版和 Go 服务（相同的 Host、salt、站点配置、时钟），对原始响应体做逐字节比较，任何空白、顺序、转义、种子、class 或内容的差异都会导致失败。
+
+在 CI 中设置 `GODOKU_REF_ROOT`/`GODOKU_REF_DATA` 后，以下页面验证为逐字节相同：`wiki:welcome`、`wiki:dokuwiki`、`no:such:page`、`start`。
+
+`wiki:syntax` 未纳入严格测试：它内嵌 `{{rss>http://slashdot.org/index.rss ...}}`，PHP 每次请求都会实时抓取该外部 feed，**PHP 自己连续两次请求的响应字节就不同**，因此不存在可对齐的确定性输出。这是外部易变数据，而非渲染差异。
+
+各层的字节级兼容范围与尚未消除的差距详见 `docs/ROADMAP.md` 与各包内的 `KNOWN_GAPS.md`。
 
 ## License
 

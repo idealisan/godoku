@@ -19,13 +19,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
+      - name: Install PHP (for strict byte-parity test)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y php-cli php-mbstring php-intl php-xml php-curl
       - name: Build
         run: go build ./...
       - name: Vet
         run: go vet ./...
-      - name: Test (with real PHP reference data)
+      - name: Test (with real PHP reference data, strict HTML parity)
         env:
-          # The integration tests must run against the real DokuWiki data
-          # directory. Missing data is a hard failure, not a silent skip.
+          # The integration and strict byte-parity tests run against the real
+          # DokuWiki checkout. Missing data is a hard failure, not a skip.
+          GODOKU_REF_ROOT: ${{ github.workspace }}/dokuwiki-reference
           GODOKU_REF_DATA: ${{ github.workspace }}/dokuwiki-reference/data
         run: go test -count=1 -v ./...
