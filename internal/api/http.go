@@ -187,6 +187,7 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	methodName, hasMethod := data.Get("method")
 	method := ""
 	var params []Value
+	namedParams := false
 	version := 0.0
 	var id Value
 	hasID := false
@@ -218,6 +219,7 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 				params = v.list
 			case kindStruct:
 				params = []Value{v}
+				namedParams = true
 			default:
 				params = []Value{v}
 			}
@@ -229,16 +231,25 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 			switch v.kind {
 			case kindArray:
 				params = v.list
+			case kindStruct:
+				params = []Value{v}
+				namedParams = true
 			default:
 				params = []Value{v}
 			}
 		} else {
 			params = []Value{data}
+			namedParams = data.kind == kindStruct
 		}
 	}
 
 	var namedErr error
-	if len(params) == 1 && params[0].kind == kindStruct {
+	// PHP's ApiCall::__invoke() treats the whole argument list as named only
+	// when array_is_list($args) is false. For JSON-RPC that means `params`
+	// itself is a JSON object; an array containing a single struct is still a
+	// positional argument list. Track the shape here rather than guessing from
+	// the decoded values.
+	if len(params) == 1 && params[0].kind == kindStruct && namedParams {
 		if m, ok := methods[method]; ok && len(m.params) > 0 {
 			positional, err := namedArgsToPositional(m.params, params[0])
 			if err != nil {

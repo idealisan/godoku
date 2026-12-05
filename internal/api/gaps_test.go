@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -189,6 +191,37 @@ func TestUserManagementAdmin(t *testing.T) {
 	_, err = s.call(ctx, "dokuwiki.createUser", []Value{Struct()})
 	if re, ok := err.(*AccessDeniedError); !ok || re.Code != 114 {
 		t.Errorf("non-admin createUser error = %v", err)
+	}
+}
+
+// TestJSONRPCArrayStructIsPositional verifies the PHP semantics confirmed
+// against the reference server: only an object `params` is treated as a named
+// argument set by ApiCall::__invoke(); an array containing one struct is one
+// positional struct argument.
+func TestJSONRPCArrayStructIsPositional(t *testing.T) {
+	s := testServer(t)
+	s.Config.IsAdmin = true
+	s.Auth = &authStub{user: "admin", admin: true}
+	payload := `{"jsonrpc":"2.0","method":"dokuwiki.createUser","params":[` +
+		`{"user":"x","password":"pw","name":"X","mail":"x@example.com","groups":["user"]}],"id":1}`
+	rec := doJSON(t, s, payload, "/lib/exe/jsonrpc.php")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":true`) {
+		t.Fatalf("array struct params: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Object params still work as PHP's named-argument shortcut.
+	payload = `{"jsonrpc":"2.0","method":"dokuwiki.createUser","params":{"userStruct":` +
+		`{"user":"y","password":"pw","name":"Y","mail":"y@example.com","groups":["user"]}},"id":2}`
+	rec = doJSON(t, s, payload, "/lib/exe/jsonrpc.php")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"result":true`) {
+		t.Fatalf("object params: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// An array containing a wrapper struct is NOT named; the handler sees a
+	// struct without a "user" key and returns PHP's createUser error 401.
+	payload = `{"jsonrpc":"2.0","method":"dokuwiki.createUser","params":[` +
+		`{"userStruct":{"user":"z","password":"pw","name":"Z","mail":"z@example.com","groups":["user"]}}],"id":3}`
+	rec = doJSON(t, s, payload, "/lib/exe/jsonrpc.php")
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":401`) {
+		t.Fatalf("array wrapper params: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

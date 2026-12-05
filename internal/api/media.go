@@ -619,7 +619,41 @@ func sLegacyGetPageInfoVersion(ctx context.Context, args []Value) (Value, error)
 	if len(args) > 1 {
 		rev = args[1].phpInt()
 	}
-	return legacyPageInfo(ctx, args[:1], rev, false)
+	result, err := legacyPageInfo(ctx, args[:1], rev, false)
+	if err != nil {
+		return Nil(), err
+	}
+	// PHP's legacyGetPageInfoVersion() returns $info->revision, which
+	// ApiCore::getPageInfo() copies from the caller's $rev argument. Unlike
+	// the other legacy wrappers, this preserves the input's PHP type: a
+	// string revision stays a string on the IXR wire.
+	version := revValFromArgs(args)
+	if version.kind == kindNil {
+		return result, nil
+	}
+	members := result.Members()
+	out := make([]Member, len(members))
+	copy(out, members)
+	for i, m := range out {
+		if m.Name == "version" {
+			out[i] = Member{Name: m.Name, Value: version}
+		}
+	}
+	return Struct(out...), nil
+}
+
+// revValFromArgs returns the raw revision argument when it carries a wire
+// type that must be preserved by wiki.getPageInfoVersion (string/bool/float).
+func revValFromArgs(args []Value) Value {
+	if len(args) < 2 {
+		return Nil()
+	}
+	switch args[1].kind {
+	case kindString, kindBool, kindFloat:
+		return args[1]
+	default:
+		return Nil()
+	}
 }
 
 func legacyPageInfo(ctx context.Context, args []Value, rev int64, _ bool) (Value, error) {
@@ -689,16 +723,26 @@ func sLegacyGetRecentChanges(ctx context.Context, args []Value) (Value, error) {
 		author, _ := change.Get("author")
 		// F15: PHP reads the current file's ACL level and byte size.
 		pageID := wiki.PageID(cleanID(id.phpString()))
-		perms, size := 8, int64(0)
+		perms := 8
+		sizeValue := Int(0)
 		if s, err := serverFrom(ctx); err == nil {
 			if s.Auth != nil {
 				perms = s.Auth.CheckAccess(ctx, pageID, currentPrincipal(ctx, s))
 			}
 			if info, err := s.Store.PageInfo(ctx, pageID); err == nil {
-				size = info.Size
+				sizeValue = Int(info.Size)
+				// PHP's @filesize(wikiFN()) returns false when the current
+				// page file is absent (only a stale changelog entry exists),
+				// and IXR encodes false as <boolean>0</boolean>. Distinguish
+				// that from a real size=0 by checking Exists.
+				if !info.Exists {
+					sizeValue = Bool(false)
+				}
 				if info.Permission != 0 {
 					perms = info.Permission
 				}
+			} else {
+				sizeValue = Bool(false)
 			}
 		}
 		out = append(out, Struct(
@@ -707,7 +751,7 @@ func sLegacyGetRecentChanges(ctx context.Context, args []Value) (Value, error) {
 			Member{"author", author},
 			Member{"version", rev},
 			Member{"perms", Int(int64(perms))},
-			Member{"size", Int(size)},
+			Member{"size", sizeValue},
 		))
 	}
 	return Array(out...), nil
