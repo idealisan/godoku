@@ -506,7 +506,7 @@ func indexTree(pages []wiki.PageID, ns string, depth int) string {
 // buttons disabled, so exported XHTML contains only <!-- EDIT{…} --> comments.
 func (h *Handler) renderExport(w http.ResponseWriter, r *http.Request, act, id string, q url.Values) {
 	ctx := r.Context()
-	text, _, found, err := h.readPage(ctx, id, 0)
+	text, modTime, found, err := h.readPage(ctx, id, 0)
 	if err != nil {
 		h.handlerError(w, r, err)
 		return
@@ -528,10 +528,10 @@ func (h *Handler) renderExport(w http.ResponseWriter, r *http.Request, act, id s
 			_, _ = w.Write([]byte(text))
 		}
 	case "export_xhtml", "export_xhtmlbody":
-		// export_xhtmlbody emits the bare XHTML body; export_xhtml wraps it in
-		// a minimal HTML shell (PHP inc/Action/Export.php). We emit the body
-		// for both here; callers that need the full shell use the template
-		// action (see renderExportXHTML). The audit requires the body form.
+		// PHP inc/Action/Export.php: export_xhtml wraps the wikipage in a
+		// complete HTML document (DOCTYPE, head with tpl_metaheaders, a
+		// <div class="dokuwiki export"> and the TOC); export_xhtmlbody emits
+		// just the bare wikipage XHTML with a single leading newline.
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("X-Robots-Tag", "noindex")
 		if !found {
@@ -546,8 +546,24 @@ func (h *Handler) renderExport(w http.ResponseWriter, r *http.Request, act, id s
 		body := stripSectionEditButtons(page.Body)
 		if act == "export_xhtmlbody" {
 			// PHP's export_xhtmlbody emits the bare wikipage XHTML; the TOC
-			// wrapper is only added by the full export_xhtml shell.
+			// wrapper is only added by the full export_xhtml shell. The
+			// renderer prepends template indentation whitespace that PHP
+			// does not produce — trim it and keep PHP's single leading LF.
 			body = stripTOC(body)
+			body = "\n" + strings.TrimLeft(body, " \t\n")
+		} else {
+			principal := h.requestPrincipal(r)
+			editor, filePath, lockedBy := h.pageInfo(ctx, id, true, modTime)
+			model := templateModel{
+				cfg: h.cfg, baseURL: h.baseURL, siteURL: h.siteURL, act: act,
+				pageID: id, title: id, body: body, exists: true,
+				modified: modTime, editor: editor, filePath: filePath, lockedBy: lockedBy,
+				rev: rev, loggedIn: principal.User != "", principal: principal,
+				sectok: h.securityToken(r), searchQuery: q.Get("q"),
+				now: h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
+				exportShell: true,
+			}
+			body = string(h.render(model))
 		}
 		_, _ = w.Write([]byte(body))
 	case "export_odt", "export_pdf":

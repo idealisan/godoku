@@ -791,7 +791,9 @@ func (h *Handler) serveJS(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("Object.defineProperty(window,'DOKU_UHN',{get:function(){console.warn('Using DOKU_UHN is deprecated. Please use JSINFO.useHeadingNavigation instead');return JSINFO.useHeadingNavigation;}});")
 	b.WriteString("Object.defineProperty(window,'DOKU_UHC',{get:function(){console.warn('Using DOKU_UHC is deprecated. Please use JSINFO.useHeadingContent instead');return JSINFO.useHeadingContent;}});")
 	jsLang, jsLangOrder := h.loadJSLang(tpl)
-	fmt.Fprintf(&b, "LANG=%s;\n", encodeOrderedJSON(jsLang, jsLangOrder))
+	fmt.Fprintf(&b, "LANG=%s;", encodeOrderedJSON(jsLang, jsLangOrder))
+	// PHP js.php calls toolbar_JSdefines('toolbar') right after LANG.
+	b.WriteString(phpToolbarJS)
 
 	files := make([]string, 0, len(coreScripts)+8)
 	files = append(files, "lib/scripts/jquery/jquery.cookie.js")
@@ -823,6 +825,10 @@ func (h *Handler) serveJS(w http.ResponseWriter, r *http.Request) {
 		b.WriteString(stripSourceMaps(string(data)))
 		b.WriteString("\n\n/* XXXXXXXXXX end of " + strings.TrimPrefix(rel, "lib/") + " XXXXXXXXXX */\n\n")
 	}
+	// PHP js_runonstart('dw_locktimer.init(conf_locktime - 60, conf_usedraft)')
+	// appends the locktimer initialisation after all script files.
+	b.WriteString("\n\n/* js_runonstart */\n")
+	b.WriteString("jQuery(function(){dw_locktimer.init(840,1);});\n")
 	js := b.String()
 	if h.cfg.CompressJS {
 		js = compressJS(js)
@@ -844,9 +850,22 @@ func compressJS(s string) string {
 	inString := byte(0)
 	inLineComment := false
 	inBlockComment := false
+	inRegex := false
 	var sPrev byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if inRegex {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+				continue
+			}
+			if c == '/' {
+				inRegex = false
+			}
+			continue
+		}
 		if inLineComment {
 			if c == '\n' {
 				inLineComment = false
@@ -872,6 +891,17 @@ func compressJS(s string) string {
 			}
 			continue
 		}
+		// A '/' after an operator or '(' starts a regex literal, not a
+		// comment. Without this, quotes inside a regex (e.g. /\\"/g) are
+		// mistaken for string starts and the rest of the file is left
+		// uncompressed.
+		if c == '/' && i+1 < len(s) && s[i+1] != '/' && s[i+1] != '*' && s[i+1] != ' ' &&
+			s[i+1] != '\t' && s[i+1] != '\n' &&
+			(sPrev == 0 || !isIdentByte(sPrev) && sPrev != ')' && sPrev != ']') {
+			inRegex = true
+			b.WriteByte(c)
+			continue
+		}
 		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
 			inLineComment = true
 			i++
@@ -891,9 +921,18 @@ func compressJS(s string) string {
 			continue
 		}
 		if c == ' ' {
-			// Collapse repeated spaces; JSStrip also keeps single spaces that
-			// separate identifiers.
-			if sPrev != 0 && isIdentByte(sPrev) {
+			// Collapse repeated spaces. JSStrip keeps a single space only
+			// when it separates two identifier/keyword-like tokens; spaces
+			// before punctuation (e.g. "function (" -> "function(") are
+			// removed.
+			var next byte
+			for k := i + 1; k < len(s); k++ {
+				if s[k] != ' ' && s[k] != '\n' && s[k] != '\t' && s[k] != '\r' {
+					next = s[k]
+					break
+				}
+			}
+			if sPrev != 0 && isIdentByte(sPrev) && next != 0 && isIdentByte(next) {
 				b.WriteByte(' ')
 			}
 			continue
