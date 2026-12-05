@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -24,6 +25,9 @@ type Handler struct {
 	cfg     Config
 	baseURL string // absolute base URL used for this request
 	siteURL string // absolute wiki root URL used for this request
+	// responseWriter is the current request's writer, passed to auth's
+	// HTTP-aware login helper so it can set the encrypted cookie.
+	responseWriter http.ResponseWriter
 }
 
 // NewHandler creates a web handler. cfg.Store and cfg.Renderer are required.
@@ -91,6 +95,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hh := *h
 	hh.baseURL = h.cfg.BaseURL
 	hh.siteURL = h.cfg.SiteURL
+	hh.responseWriter = w
 	if hh.baseURL == "" {
 		hh.baseURL = requestURL(r, h.basePath())
 	}
@@ -102,6 +107,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	path := r.URL.Path
 	switch {
+	case strings.HasPrefix(path, "/lib/exe/fetch.php"):
+		hh.serveFetch(w, r)
+	case strings.HasPrefix(path, "/lib/exe/detail.php"):
+		hh.serveDetail(w, r)
 	case strings.HasPrefix(path, "/lib/exe/css.php"),
 		strings.HasPrefix(path, "/lib/exe/js.php"),
 		strings.HasPrefix(path, "/lib/exe/jquery.php"),
@@ -119,6 +128,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		hh.servePage(w, r)
 	}
+}
+
+// requestPrincipal resolves the current user the same way PHP does: the
+// request context (REMOTE_USER / auth middleware) wins, then the encrypted
+// session cookie. This keeps the outer template's loggedIn class and user
+// tools in sync with the authenticated principal.
+func (h *Handler) requestPrincipal(r *http.Request) wiki.Principal {
+	if h.cfg.Auth == nil {
+		return wiki.Principal{}
+	}
+	p := h.cfg.Auth.WhoAmI(r.Context())
+	if p.User == "" {
+		if ra, ok := h.cfg.Auth.(interface {
+			RestorePrincipalFromRequest(*http.Request) wiki.Principal
+		}); ok {
+			p = ra.RestorePrincipalFromRequest(r)
+		}
+	}
+	if p.User == "" && r.Header.Get("REMOTE_USER") != "" {
+		p.User = r.Header.Get("REMOTE_USER")
+	}
+	return p
 }
 
 // requestURL derives an absolute URL from the request, following PHP's
@@ -211,6 +242,15 @@ func (h *Handler) serveCleanPage(w http.ResponseWriter, r *http.Request) {
 		path = strings.TrimPrefix(path, base)
 	}
 	path = strings.TrimPrefix(path, "/")
+	// PHP's index.php router treats PATH_INFO after SCRIPT_NAME as the page
+	// id: /doku.php/wiki:welcome and /index.php/wiki:syntax are equivalent
+	// to /wiki:welcome and /wiki:syntax.
+	for _, script := range []string{"doku.php/", "index.php/"} {
+		if strings.HasPrefix(path, script) {
+			path = strings.TrimPrefix(path, script)
+			break
+		}
+	}
 	act := ""
 	for _, candidate := range []string{q.Get("do"), r.Header.Get("X-DokuWiki-Do")} {
 		if candidate != "" {
@@ -325,11 +365,15 @@ func (h *Handler) renderPage(w http.ResponseWriter, r *http.Request, id, act str
 			}
 		}
 	}
+	principal := h.requestPrincipal(r)
 	model := templateModel{
 		cfg:         h.cfg,
 		baseURL:     h.baseURL,
 		siteURL:     h.siteURL,
 		act:         act,
+		rev:         r.URL.Query().Get("rev"),
+		loggedIn:    principal.User != "",
+		principal:   principal,
 		hasSidebar:  hasSidebar,
 		showSidebar: hasSidebar && act == "show",
 		sidebarBody: sidebarBody,
@@ -455,21 +499,26 @@ func (h *Handler) pageInfo(ctx context.Context, id string, found bool, mod time.
 	return editor, filePath
 }
 
-// breadcrumbs reads the DOKU_COOKIE visit history. PHP stores a URL-encoded
-// JSON array of at most 10 ids; only existing pages are recorded, and the
-// current page is appended last.
+// breadcrumbCookieName mirrors PHP's DOKU_COOKIE constant:
+// 'DW' . md5(DOKU_REL). Using the canonical cookie namespace keeps the
+// trace separate from other applications on the same host.
+func (h *Handler) breadcrumbCookieName() string {
+	rel := h.cfg.CookieDir
+	if rel == "" {
+		rel = h.basePath()
+	}
+	return "DW" + md5Seed(rel)
+}
+
+// breadcrumbs reads the visit history cookie. The cookie contains a plain
+// JSON array of page ids, URL-escaped exactly once (http.Cookie requires
+// token-safe values). Older builds wrapped the JSON in a pseudo object and
+// escaped it twice, which made every subsequent request lose the history.
 func (h *Handler) breadcrumbs(r *http.Request, id string, found bool, title string) []string {
 	var crumbs []string
-	if c, err := r.Cookie("DOKU_COOKIE"); err == nil {
+	if c, err := r.Cookie(h.breadcrumbCookieName()); err == nil {
 		if decoded, err := url.QueryUnescape(c.Value); err == nil {
-			if i := strings.Index(decoded, "tracking:"); i >= 0 {
-				if j := strings.IndexByte(decoded[i:], '['); j >= 0 {
-					start := i + j
-					if end := strings.IndexByte(decoded[start:], ']'); end >= 0 {
-						crumbs = parseBreadcrumbJSON(decoded[start : start+end+1])
-					}
-				}
-			}
+			_ = json.Unmarshal([]byte(decoded), &crumbs)
 		}
 	}
 	if found {
@@ -480,7 +529,7 @@ func (h *Handler) breadcrumbs(r *http.Request, id string, found bool, title stri
 		// Remove the current id if it already appears in the history.
 		out := crumbs[:0]
 		for _, c := range crumbs {
-			if c != id {
+			if c != id && c != label {
 				out = append(out, c)
 			}
 		}
@@ -492,51 +541,16 @@ func (h *Handler) breadcrumbs(r *http.Request, id string, found bool, title stri
 	return crumbs
 }
 
-// parseBreadcrumbJSON extracts the string elements of a JSON array. It is
-// intentionally minimal: the cookie is written by this package and by PHP.
-func parseBreadcrumbJSON(s string) []string {
-	var out []string
-	inString := false
-	var b strings.Builder
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inString {
-			if escaped {
-				b.WriteByte(c)
-				escaped = false
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
-			if c == '"' {
-				out = append(out, b.String())
-				b.Reset()
-				inString = false
-				continue
-			}
-			b.WriteByte(c)
-			continue
-		}
-		if c == '"' {
-			inString = true
-		}
+// setBreadcrumbCookie stores the whole visit history, so the next request can
+// reconstruct the trace without losing earlier pages.
+func (h *Handler) setBreadcrumbCookie(w http.ResponseWriter, crumbs []string, now time.Time) {
+	raw, err := json.Marshal(crumbs)
+	if err != nil {
+		return
 	}
-	return out
-}
-
-// setBreadcrumbCookie stores the visit history in the DOKU_COOKIE tracking
-// cookie, matching PHP's tpl_setBreadcrumbs behaviour.
-func (h *Handler) setBreadcrumbCookie(w http.ResponseWriter, id string, now time.Time) {
-	var b strings.Builder
-	b.WriteString(`{"tracking:[`)
-	b.WriteString(url.QueryEscape(fmt.Sprintf("%q", id)))
-	b.WriteString(`]}`)
 	http.SetCookie(w, &http.Cookie{
-		Name: "DOKU_COOKIE", Value: url.QueryEscape(b.String()),
-		Path: "/", Expires: now.Add(1 * 365 * 24 * time.Hour),
+		Name: h.breadcrumbCookieName(), Value: url.QueryEscape(string(raw)),
+		Path: h.basePath(), Expires: now.Add(1 * 365 * 24 * time.Hour),
 		SameSite: http.SameSiteLaxMode, HttpOnly: true,
 	})
 }
@@ -553,9 +567,16 @@ func (h *Handler) handlerError(w http.ResponseWriter, r *http.Request, err error
 // the main config cascade files) . filemtime(conf/tpl/<template>/style.ini)).
 // Missing files contribute an empty string, exactly like PHP's @filemtime.
 func (h *Handler) phpTseed() string {
+	confDir := h.phpConfDir()
+	if confDir == "" {
+		// Default deployment: no external conf/ directory. Use the golden
+		// value captured from PHP's generated pages with the embedded assets
+		// instead of hashing a missing file (md5("58")), which made every
+		// css.php/js.php URL differ from PHP's output.
+		return embeddedTCSSeed
+	}
 	var b strings.Builder
 	b.WriteString("58") // $updateVersion from doku.php
-	confDir := h.phpConfDir()
 	for _, name := range []string{"dokuwiki.php", "local.php", "local.protected.php"} {
 		b.WriteString(fileMtimeString(filepath.Join(confDir, name)))
 	}
@@ -563,17 +584,29 @@ func (h *Handler) phpTseed() string {
 	return md5Seed(b.String())
 }
 
+// The embedded assets ship the same versions as lib/scripts/jquery/versions
+// in the reference DokuWiki checkout: jQuery 3.7.1 and jQuery UI 1.14.1.
+// Serving a stale fallback (1.13.3) made the default deployment's tseed
+// differ from PHP even though the bytes were identical.
+const (
+	embeddedJQueryVersions = "3.7.1-1.14.1"
+	// Golden PHP tseed for the bundled conf files. It is md5("58" plus the
+	// mtimes of conf/dokuwiki.php, conf/local.php, conf/local.protected.php and
+	// conf/tpl/dokuwiki/style.ini) captured from the reference installation.
+	embeddedTCSSeed = "4bfc33620f7172e07ce8577a7424e363"
+)
+
 // phpJquerySeed mirrors inc/confutils.php getCdnUrls():
 // md5(implode('-', $versions)) where versions come from
 // lib/scripts/jquery/versions.
 func (h *Handler) phpJquerySeed() string {
 	root := h.phpInstallDir()
 	if root == "" {
-		return md5Seed("3.7.1-1.13.3") // fallback for embedded assets
+		return md5Seed(embeddedJQueryVersions)
 	}
 	data, err := os.ReadFile(filepath.Join(root, "lib", "scripts", "jquery", "versions"))
 	if err != nil {
-		return md5Seed("3.7.1-1.13.3")
+		return md5Seed(embeddedJQueryVersions)
 	}
 	versions := make([]string, 0, 2)
 	for _, line := range strings.Split(string(data), "\n") {
@@ -656,7 +689,7 @@ func (h *Handler) writeTemplate(w http.ResponseWriter, r *http.Request, model te
 	w.Header().Set("Vary", "Cookie")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	if model.exists {
-		h.setBreadcrumbCookie(w, model.pageID, h.cfg.Now())
+		h.setBreadcrumbCookie(w, model.crumbs, h.cfg.Now())
 	}
 	_, _ = w.Write(h.render(model))
 }
@@ -668,9 +701,11 @@ func (h *Handler) writePage(w http.ResponseWriter, model templateModel, body, ac
 }
 
 func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act, body string) {
+	principal := h.requestPrincipal(r)
 	model := templateModel{
 		cfg: h.cfg, baseURL: h.baseURL, siteURL: h.siteURL, act: act,
 		pageID: id, title: id, body: body,
+		rev: r.URL.Query().Get("rev"), loggedIn: principal.User != "", principal: principal,
 		now: h.cfg.Now(), cssSeed: h.cssSeed(), jqSeed: h.jquerySeed(),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

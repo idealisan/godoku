@@ -20,10 +20,17 @@ import (
 // golden files in testdata/dynamic_golden.
 func dynamicReference(t *testing.T) string {
 	t.Helper()
+	// CI provides GODOKU_REF_ROOT; prefer it over local development paths so
+	// the golden tests actually exercise the checkout under test instead of
+	// silently skipping when a developer copy exists elsewhere.
 	for _, p := range []string{
+		os.Getenv("GODOKU_REF_ROOT"),
 		filepath.Join(os.Getenv("HOME"), "Developer", "dokuwiki-reference"),
 		filepath.Join("..", "..", "dokuwiki-reference"),
 	} {
+		if p == "" {
+			continue
+		}
 		if _, err := os.Stat(filepath.Join(p, "lib", "exe", "css.php")); err == nil {
 			return p
 		}

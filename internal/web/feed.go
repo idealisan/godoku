@@ -35,33 +35,36 @@ func (h *Handler) serveFeed(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	typ := q.Get("type")
 	if typ == "" {
-		typ = "rss"
+		typ = h.cfg.FeedType
+		if typ == "" {
+			typ = "rss1" // $conf['rss_type'] default in the reference
+		}
 	}
 	switch typ {
-	case "rss", "rss1":
+	case "rss", "rss1", "rss2":
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-	case "rss2":
-		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-	case "atom", "atom1":
+	case "atom":
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	case "atom1":
 		w.Header().Set("Content-Type", "application/atom+xml; charset=utf-8")
 	default:
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-		typ = "rss"
+		typ = "rss1"
 	}
 	w.Header().Set("X-Robots-Tag", "noindex")
 	w.Header().Set("Cache-Control", "must-revalidate, post-check=0, pre-check=0")
 	w.Header().Set("Pragma", "public")
 
-	num := h.cfg.FeedRecent
-	if num <= 0 {
-		num = 15
+	recent := h.cfg.FeedRecent
+	if recent <= 0 {
+		recent = 20
 	}
-	if n, err := strconv.Atoi(q.Get("num")); err == nil && n > 0 {
+	num := recent
+	if n, err := strconv.Atoi(q.Get("num")); err == nil {
 		num = n
 	}
-	if num > num*5 {
-		num = num * 5
-	}
+	// PHP FeedCreatorOptions: min(max(1, num), recent*5).
+	num = min(max(1, num), recent*5)
 	ns := h.cleanID(q.Get("ns"))
 	entries := h.feedEntries(r.Context(), ns, num)
 	base := strings.TrimSuffix(h.siteURL, "/")
@@ -71,6 +74,8 @@ func (h *Handler) serveFeed(w http.ResponseWriter, r *http.Request) {
 		out = renderAtomFeed(h, base, entries, typ == "atom1", ns)
 	case "rss2":
 		out = renderRSS2Feed(h, base, entries, ns)
+	case "rss":
+		out = renderRSS091Feed(h, base, entries, ns)
 	default:
 		out = renderRSS1Feed(h, base, entries, ns)
 	}
@@ -192,6 +197,32 @@ func feedHeader(h *Handler, base, mime string) string {
 	return fmt.Sprintf("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"+
 		"<!-- generator=\"FeedCreator 1.8\" -->\n"+
 		"<?xml-stylesheet href=\"%s/lib/exe/css.php?s=feed\" type=\"text/css\"?>\n", base)
+}
+
+// renderRSS091Feed implements the RSS 0.91 format used by type=rss.
+func renderRSS091Feed(h *Handler, base string, entries []feedEntry, ns string) string {
+	var b strings.Builder
+	b.WriteString(feedHeader(h, base, "rss"))
+	b.WriteString(`<rss version="0.91">
+    <channel>
+        <title>` + feedTitle(h, ns) + `</title>
+        <description></description>
+        <link>` + base + `/</link>
+        <lastBuildDate>` + hsc(time.Now().UTC().Format(time.RFC1123Z)) + `</lastBuildDate>
+        <generator>FeedCreator 1.8</generator>
+`)
+	for _, e := range entries {
+		fmt.Fprintf(&b, `        <item>
+            <title>%s</title>
+            <link>%s</link>
+            <description>%s</description>
+            <author>%s</author>
+            <pubDate>%s</pubDate>
+        </item>
+`, hsc(e.Title), e.Link, e.Body, hsc(e.User), hsc(e.Date.Format(time.RFC1123Z)))
+	}
+	b.WriteString("    </channel>\n</rss>\n")
+	return b.String()
 }
 
 func renderRSS1Feed(h *Handler, base string, entries []feedEntry, ns string) string {
