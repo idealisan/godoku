@@ -70,17 +70,21 @@ func (s *fakeStore) ListRevisions(context.Context, wiki.PageID) ([]wiki.Revision
 func (s *fakeStore) WriteMeta(context.Context, wiki.PageID, wiki.Metadata, bool) error {
 	return nil
 }
-func (s *fakeStore) ReadMedia(context.Context, string) ([]byte, error) { return nil, nil }
+func (s *fakeStore) ReadMedia(context.Context, string, int64) ([]byte, error) { return nil, nil }
 func (s *fakeStore) WriteMedia(context.Context, string, []byte, wiki.PageEdit) error {
 	return nil
 }
 func (s *fakeStore) ListMedia(context.Context, string) ([]string, error) { return nil, nil }
-func (s *fakeStore) MediaInfo(context.Context, string) (wiki.MediaInfo, error) {
+func (s *fakeStore) MediaInfo(context.Context, string, int64) (wiki.MediaInfo, error) {
 	return wiki.MediaInfo{}, nil
 }
 func (s *fakeStore) Lock(context.Context, wiki.PageID) (wiki.UnlockFunc, error) {
 	return func() error { return nil }, nil
 }
+func (s *fakeStore) DeleteMedia(context.Context, string, wiki.PageEdit) error { return nil }
+func (s *fakeStore) IsLocked(context.Context, wiki.PageID) (bool, error)      { return false, nil }
+func (s *fakeStore) ForceUnlock(context.Context, wiki.PageID) error          { return nil }
+func (s *fakeStore) Search(context.Context, string) ([]wiki.SearchHit, error) { return nil, nil }
 
 // fragmentRenderer returns the golden wiki-body fragment recorded from the
 // PHP reference for the requested page. This isolates the web/template layer

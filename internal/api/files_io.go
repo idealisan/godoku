@@ -48,13 +48,10 @@ func readGlobalChanges(s *Server, kind string) ([]storage.ChangesEntry, error) {
 	return out, nil
 }
 
-// unlockPage releases a lock held for id. The wiki.Store.Lock API returns an
-// UnlockFunc; there is no direct "unlock by id", so we acquire-and-release to
-// discover the lock path when possible. Releasing someone else's lock is not
-// possible through the shared interface, so unlock always reports failure for
-// locks we did not create in this request (matching PHP's checklock gate).
-func unlockPage(_ context.Context, _ *Server, _ wiki.PageID) error {
-	return os.ErrNotExist
+// unlockPage releases a lock held for id, including locks acquired by a
+// different request, via wiki.Store.ForceUnlock.
+func unlockPage(ctx context.Context, s *Server, id wiki.PageID) error {
+	return s.Store.ForceUnlock(ctx, id)
 }
 
 // indexedPages returns the set of page ids that have a .indexed marker in
