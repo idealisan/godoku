@@ -62,7 +62,21 @@ type MediaInfo struct {
 
 // Principal is the authenticated user context for ACL checks.
 type Principal struct {
-	User   string
-	Groups []string
-	Admin  bool
+	User          string
+	Name          string
+	Mail          string
+	Groups        []string
+	Admin         bool
+	Manager       bool
+	Authenticated bool
+}
+
+// MediaRevision describes one media attic entry.
+type MediaRevision struct {
+	Rev  int64
+	Time int64
+	User string
+	Sum  string
+	Size int64
+	Type string
 }

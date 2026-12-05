@@ -1,6 +1,9 @@
 package wiki
 
-import "context"
+import (
+	"context"
+	"net/http"
+)
 
 // Store abstracts the on-disk DokuWiki data directory. Implementations must
 // read and write the exact same file layout as the PHP original, including
@@ -32,6 +35,7 @@ type Store interface {
 	DeleteMedia(ctx context.Context, id string, edit PageEdit) error
 	ListMedia(ctx context.Context, namespace string) ([]string, error)
 	MediaInfo(ctx context.Context, id string, rev int64) (MediaInfo, error)
+	ListMediaRevisions(ctx context.Context, id string) ([]MediaRevision, error)
 	// Lock / Unlock manage data/locks/<id>.lock. Unlock is idempotent.
 	Lock(ctx context.Context, id PageID) (UnlockFunc, error)
 	// IsLocked / ForceUnlock support cross-request lock management
@@ -79,4 +83,14 @@ type Auth interface {
 	DeleteUsers(ctx context.Context, users []string) ([]string, error)
 	Login(ctx context.Context, user, password string) (bool, error)
 	Logoff(ctx context.Context) error
+	// IsAdmin / IsManager mirror auth_isAdmin/auth_isManager.
+	IsAdmin(p Principal) bool
+	IsManager(p Principal) bool
+	// UserInfo returns full user data (name/mail/groups) for whoAmI.
+	UserInfo(ctx context.Context, user string) (Principal, bool)
+	// RestorePrincipalFromRequest reads and decrypts the DokuWiki auth cookie
+	// from r, returning the authenticated principal (anonymous if none).
+	RestorePrincipalFromRequest(r *http.Request) Principal
+	// SessionID returns the current session id, creating one if needed.
+	SessionID(ctx context.Context) string
 }
