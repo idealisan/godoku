@@ -154,10 +154,12 @@ func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit 
 	if timestamp == 0 {
 		timestamp = time.Now().Unix()
 	}
-	// PHP guarantees that two changes never share a timestamp.
-	if edit.Timestamp == 0 {
-		if info, err := os.Stat(path); err == nil && info.ModTime().Unix() >= timestamp {
-			timestamp = info.ModTime().Unix() + 1
+	// PHP guarantees that two changes never share a timestamp. The changelog
+	// is authoritative: bump past the newest recorded revision even when the
+	// caller supplied an explicit timestamp.
+	if entries, err := s.readChanges(cleaned); err == nil && len(entries) > 0 {
+		if newest := entries[0].Date; timestamp <= newest {
+			timestamp = newest + 1
 		}
 	}
 
@@ -401,7 +403,7 @@ func (s *Store) ListRevisions(ctx context.Context, id wiki.PageID) ([]wiki.Revis
 			continue
 		}
 		revs = append(revs, wiki.Revision{
-			Rev: e.Date, Time: e.Date, User: e.User, Sum: e.Summary,
+			Rev: e.Date, Time: e.Date, User: e.User, IP: e.IP, Sum: e.Summary,
 			Size: e.SizeChange, Type: e.Type,
 		})
 	}
@@ -491,6 +493,11 @@ func (s *Store) WriteMedia(ctx context.Context, id string, data []byte, edit wik
 	}
 	if timestamp <= oldRev {
 		timestamp = oldRev + 1
+	}
+	if revs, err := s.ListMediaRevisions(ctx, cleaned); err == nil && len(revs) > 0 {
+		if newest := revs[0].Rev; timestamp <= newest {
+			timestamp = newest + 1
+		}
 	}
 	changeType := "E"
 	if oldRev == 0 {
@@ -639,6 +646,11 @@ func (s *Store) DeleteMedia(ctx context.Context, id string, edit wiki.PageEdit) 
 	if timestamp <= oldRev {
 		timestamp = oldRev + 1
 	}
+	if revs, err := s.ListMediaRevisions(ctx, cleaned); err == nil && len(revs) > 0 {
+		if newest := revs[0].Rev; timestamp <= newest {
+			timestamp = newest + 1
+		}
+	}
 
 	// media_delete() archives the current file before unlinking it.
 	if err := s.writeMediaAttic(wiki.PageID(cleaned), oldRev, path); err != nil {
@@ -648,15 +660,14 @@ func (s *Store) DeleteMedia(ctx context.Context, id string, edit wiki.PageEdit) 
 		return &PathError{Op: "remove", Path: path, Err: err}
 	}
 
-	// Delete media metadata files: <id>.meta and <id>.changes in media_meta.
+	// PHP keeps media_meta/<id>.changes on delete so the revision history
+	// remains available; only purge the cached metadata file.
 	metaBase, err := s.mediaMetaPath(wiki.PageID(cleaned))
 	if err != nil {
 		return err
 	}
-	for _, ext := range []string{".meta", ".changes"} {
-		if err := os.Remove(metaBase + ext); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return &PathError{Op: "remove", Path: metaBase + ext, Err: err}
-		}
+	if err := os.Remove(metaBase + ".meta"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return &PathError{Op: "remove", Path: metaBase + ".meta", Err: err}
 	}
 
 	ip := edit.Target
@@ -884,6 +895,15 @@ func (s *Store) appendChangelog(id wiki.PageID, entry ChangesEntry) error {
 }
 
 func (s *Store) appendMediaChangelog(entry ChangesEntry) error {
+	// MediaChangeLog::addLogEntry() writes to both the per-media changelog in
+	// media_meta/ and the global _media.changes feed.
+	base, err := s.mediaMetaPath(wiki.PageID(entry.ID))
+	if err != nil {
+		return err
+	}
+	if err := appendChangelogLine(base+".changes", entry); err != nil {
+		return err
+	}
 	global := filepath.Join(s.dataDir, "meta", "_media.changes")
 	return appendChangelogLine(global, entry)
 }
@@ -1021,9 +1041,60 @@ func (s *Store) updatePageMeta(id wiki.PageID, entry ChangesEntry, changeType st
 		// p_purge_metadata empties every non-persistent field.
 		cur = purgeCurrent(cur)
 	} else {
-		lastChange := lastChangeValue(entry)
-		cur = phpArraySet(cur, phpString("last_change"), lastChange)
-		pers = phpArraySet(pers, phpString("last_change"), lastChange)
+		// Rebuild the persistent array in PHP's key order. PHP only keeps
+		// date.created there; date.modified belongs to the current array.
+		persDate := pers.Get("date")
+		created := persDate.Get("created")
+		newPers := PHPValue{Type: 'a'}
+		if created.Type == 'i' {
+			d := PHPValue{Type: 'a'}
+			d = phpArraySet(d, phpString("created"), created)
+			newPers = phpArraySet(newPers, phpString("date"), d)
+		}
+		if u := pers.Get("user"); u.Type == 's' {
+			newPers = phpArraySet(newPers, phpString("user"), u)
+		} else {
+			newPers = phpArraySet(newPers, phpString("user"), phpString(""))
+		}
+		if c := pers.Get("creator"); c.Type == 's' {
+			newPers = phpArraySet(newPers, phpString("creator"), c)
+		} else {
+			newPers = phpArraySet(newPers, phpString("creator"), phpString(""))
+		}
+		newPers = phpArraySet(newPers, phpString("last_change"), pageLastChangeValue(entry))
+		pers = newPers
+
+		// Render the file-backed metadata fields PHP adds on the next view:
+		// title, TOC, abstract, relation and internal.
+		text, _ := s.ReadPage(context.Background(), id, 0)
+		rm := renderMeta(string(id), text, func(target string) bool {
+			exists, err := s.pageExists(wiki.PageID(target), 0)
+			return err == nil && exists
+		})
+
+		newCur := PHPValue{Type: 'a'}
+		newCur = phpArraySet(newCur, phpString("date"), cur.Get("date"))
+		if u := cur.Get("user"); u.Type == 's' {
+			newCur = phpArraySet(newCur, phpString("user"), u)
+		} else {
+			newCur = phpArraySet(newCur, phpString("user"), phpString(""))
+		}
+		if c := cur.Get("creator"); c.Type == 's' {
+			newCur = phpArraySet(newCur, phpString("creator"), c)
+		} else {
+			newCur = phpArraySet(newCur, phpString("creator"), phpString(""))
+		}
+		if rm.Title != "" {
+			newCur = phpArraySet(newCur, phpString("title"), phpString(rm.Title))
+		}
+		desc := PHPValue{Type: 'a'}
+		desc = phpArraySet(desc, phpString("tableofcontents"), rm.TOC)
+		desc = phpArraySet(desc, phpString("abstract"), phpString(rm.Abstract))
+		newCur = phpArraySet(newCur, phpString("description"), desc)
+		newCur = phpArraySet(newCur, phpString("relation"), rm.Relation)
+		newCur = phpArraySet(newCur, phpString("internal"), rm.Internal)
+		newCur = phpArraySet(newCur, phpString("last_change"), pageLastChangeValue(entry))
+		cur = newCur
 	}
 
 	root = phpArraySet(root, phpString("current"), cur)
@@ -1070,6 +1141,20 @@ func lastChangeValue(e ChangesEntry) PHPValue {
 	return v
 }
 
+// pageLastChangeValue is the 10-key variant written by PageFile::updateMetadata
+// in the reference checkout (it includes a redundant "timestamp" key).
+func pageLastChangeValue(e ChangesEntry) PHPValue {
+	v := lastChangeValue(e)
+	out := PHPValue{Type: 'a'}
+	for i, k := range v.Keys {
+		out = phpArrayAdd(out, k, v.Vals[i])
+		if k.Type == 's' && k.Str == "sizechange" {
+			out = phpArrayAdd(out, phpString("timestamp"), phpInt(e.Date))
+		}
+	}
+	return out
+}
+
 func purgeCurrent(v PHPValue) PHPValue {
 	if v.Type != 'a' {
 		return PHPValue{Type: 'a'}
@@ -1111,12 +1196,36 @@ func (s *Store) writeMediaAttic(id wiki.PageID, rev int64, current string) error
 	return os.Chtimes(path, t, t)
 }
 
+// mimeTypes is generated from PHP's conf/mime.conf (all active entries, with
+// the leading '!' download marker stripped). PHP's mimetype() falls back to
+// application/octet-stream for unknown extensions.
 var mimeTypes = map[string]string{
 	"jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
-	"png": "image/png", "svg": "image/svg+xml", "pdf": "application/pdf",
-	"txt": "text/plain", "md": "text/plain", "html": "text/html",
-	"css": "text/css", "js": "application/javascript", "json": "application/json",
-	"zip": "application/zip", "gz": "application/gzip",
+	"png": "image/png", "webp": "image/webp", "ico": "image/vnd.microsoft.icon",
+	"mp3": "audio/mpeg", "ogg": "audio/ogg", "wav": "audio/wav",
+	"webm": "video/webm", "ogv": "video/ogg", "mp4": "video/mp4",
+	"vtt": "text/vtt",
+	"tgz": "application/octet-stream", "tar": "application/x-gtar",
+	"gz": "application/octet-stream", "bz2": "application/octet-stream",
+	"zip": "application/zip", "rar": "application/rar",
+	"7z": "application/x-7z-compressed",
+	"pdf": "application/pdf", "ps": "application/postscript",
+	"rpm": "application/octet-stream", "deb": "application/octet-stream",
+	"doc": "application/msword", "xls": "application/msexcel",
+	"ppt": "application/mspowerpoint", "rtf": "application/msword",
+	"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	"xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	"pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	"sxw": "application/soffice", "sxc": "application/soffice",
+	"sxi": "application/soffice", "sxd": "application/soffice",
+	"odc": "application/vnd.oasis.opendocument.chart",
+	"odf": "application/vnd.oasis.opendocument.formula",
+	"odg": "application/vnd.oasis.opendocument.graphics",
+	"odi": "application/vnd.oasis.opendocument.image",
+	"odp": "application/vnd.oasis.opendocument.presentation",
+	"ods": "application/vnd.oasis.opendocument.spreadsheet",
+	"odt": "application/vnd.oasis.opendocument.text",
+	"svg": "image/svg+xml",
 }
 
 // mimeType returns the MIME type for a media ID, matching conf/mime.conf.

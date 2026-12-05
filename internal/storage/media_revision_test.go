@@ -123,10 +123,15 @@ func TestDeleteMedia(t *testing.T) {
 	if _, err := s.ReadMedia(ctx, id, 0); !IsNotFound(err) {
 		t.Errorf("media still readable after delete: %v", err)
 	}
-	for _, ext := range []string{".meta", ".changes"} {
-		if _, err := os.Stat(metaBase + ext); !os.IsNotExist(err) {
-			t.Errorf("media meta %s still present after delete", ext)
-		}
+	if _, err := os.Stat(metaBase + ".meta"); !os.IsNotExist(err) {
+		t.Error("media meta .meta still present after delete")
+	}
+	// PHP keeps the per-media changelog on delete so the deletion is visible
+	// in the file's revision history.
+	if data, err := os.ReadFile(metaBase + ".changes"); err != nil {
+		t.Errorf("per-media changelog missing after delete: %v", err)
+	} else if !strings.Contains(string(data), "\tD\t"+id+"\teditor\t") {
+		t.Errorf("per-media changelog = %q", data)
 	}
 	// Changelog records the deletion in the global media changelog.
 	changes, err := os.ReadFile(filepath.Join(dir, "meta", "_media.changes"))

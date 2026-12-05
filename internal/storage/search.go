@@ -605,20 +605,18 @@ func buildSnippet(text string, highlight []string) string {
 			break
 		}
 		matchStart, matchEnd := all[first].start, all[first].end
-		// Try to extend to 3 matches (<=45 char gaps, different terms).
-		// PHP's (?!\N) lookaheads prevent the same term from matching twice
-		// in one regex match, so with a single term only re1 applies.
-		multiTerm := len(terms) > 1
-		if multiTerm {
-			if i2 := selectNext(matchEnd, 45, all[first].term); i2 >= 0 {
-				if i3 := selectNext(all[i2].end, 45, all[i2].term); i3 >= 0 {
-					matchEnd = all[i3].end
-				} else {
-					matchEnd = all[i2].end
-				}
-			} else if i2 := selectNext(matchEnd, 75, all[first].term); i2 >= 0 {
+		// PHP tries re3 (three matches with <=45 char gaps), then re2 (two
+		// with <=75), then re1. Its (?!\1) lookahead only rejects an
+		// *immediately* repeated identical capture, so the same term may
+		// appear again later in the same window.
+		if i2 := selectNext(matchEnd, 45, -1); i2 >= 0 {
+			if i3 := selectNext(all[i2].end, 45, -1); i3 >= 0 {
+				matchEnd = all[i3].end
+			} else {
 				matchEnd = all[i2].end
 			}
+		} else if i2 := selectNext(matchEnd, 75, -1); i2 >= 0 {
+			matchEnd = all[i2].end
 		}
 
 		idx := matchStart
