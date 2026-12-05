@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // This file implements the subset of lib/plugins/info/syntax.php that can be
@@ -28,6 +29,21 @@ func (r *xhtmlRenderer) infoPlugin(kind string) {
 			return
 		}
 		r.infoListPlugins(strings.TrimSuffix(kind, "plugins"))
+	case "syntaxmodes", "syntaxtypes":
+		// PHP builds these tables from ModeRegistry, which only exists in
+		// the PHP runtime. Emit the same wrapper/structure; without a
+		// registry there are no rows to list.
+		r.doc.WriteString(`<div class="table"><table class="inline"><tbody></tbody></table></div>`)
+	case "helpermethods":
+		// PHP calls getMethods() on each loaded helper plugin. Method
+		// metadata is PHP-only, so this renders no sections.
+	case "hooks":
+		// PHP lists the registered event handlers; none are registered
+		// for a standalone renderer.
+		r.doc.WriteString("<ul></ul>")
+	case "datetime":
+		// PHP's date('r') is RFC 2822.
+		r.doc.WriteString(time.Now().Format(time.RFC1123Z))
 	default:
 		// PHP's default branch: $renderer->doc .= "no info about " . htmlspecialchars($data[0])
 		r.doc.WriteString("no info about " + hsc(kind))

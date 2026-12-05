@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"encoding/hex"
+	"fmt"
 	"image"
 	"image/gif"
 	"image/jpeg"
@@ -24,10 +25,10 @@ import (
 // parser embeds in fetch.php URLs for resized images.
 func mediaToken(id, w, h, salt string) string {
 	token := id
-	if w != "" {
+	if w != "" && w != "0" {
 		token += "." + w
 	}
-	if h != "" {
+	if h != "" && h != "0" {
 		token += "." + h
 	}
 	mac := hmac.New(md5.New, []byte(salt))
@@ -93,7 +94,10 @@ func (h *Handler) serveFetch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
-	width, height := q.Get("w"), q.Get("h")
+	// PHP reads w/h with $INPUT->int(), i.e. a C-style integer cast: "abc"
+	// becomes 0 and trailing garbage is ignored. The token is computed from
+	// those integers, so w=abc needs no token at all.
+	width, height := phpIntString(q.Get("w")), phpIntString(q.Get("h"))
 	if isExternalMedia(media) {
 		// External images need a token even without resizing. We never proxy
 		// remote content; redirect to the original like PHP does when its
@@ -110,7 +114,7 @@ func (h *Handler) serveFetch(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad request", http.StatusBadRequest)
 		return
 	}
-	if (width != "" || height != "") && mediaToken(id, width, height, h.cfg.MediaSalt) != q.Get("tok") {
+	if (atoi(width) > 0 || atoi(height) > 0) && mediaToken(id, width, height, h.cfg.MediaSalt) != q.Get("tok") {
 		http.Error(w, "Precondition Failed", http.StatusPreconditionFailed)
 		return
 	}
@@ -128,18 +132,72 @@ func (h *Handler) serveFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mime, download := h.mediaMIME(id)
-	w.Header().Set("Content-Type", mime)
-	if download {
-		w.Header().Set("Content-Disposition", `attachment; filename="`+filepath.Base(id)+`"`)
-	} else {
-		w.Header().Set("Content-Disposition", `inline; filename="`+filepath.Base(id)+`"`)
-	}
-	w.Header().Set("Cache-Control", "public, max-age=3600")
 	fit := q.Get("fit") == "1"
 	if wReq, hReq := atoi(width), atoi(height); (wReq > 0 || hReq > 0) && !strings.HasPrefix(mime, "image/svg+xml") {
 		if resized, ok := resizeMedia(data, mime, wReq, hReq, fit); ok {
 			data = resized
 		}
+	}
+
+	// PHP's sendFile(): session/cache headers, conditional GET, CSP and
+	// range support (inc/fetch.functions.php, inc/httputils.php).
+	mod := h.cfg.Now()
+	if info, err := h.cfg.Store.MediaInfo(r.Context(), id, rev); err == nil && info.ModTime > 0 {
+		mod = time.Unix(info.ModTime, 0)
+	}
+	lastModified := mod.UTC().Format("Mon, 02 Jan 2006 15:04:05") + " GMT"
+	etagSum := md5.Sum([]byte(lastModified))
+	etag := `"` + hex.EncodeToString(etagSum[:]) + `"`
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; media-src 'self'; object-src 'self'; font-src 'self' data:; form-action 'none'; frame-ancestors 'self';")
+	maxAge := 86400 // conf['cachetime'] = 60*60*24
+	if strings.EqualFold(q.Get("cache"), "nocache") {
+		maxAge = 0
+	}
+	if maxAge > 0 {
+		w.Header().Set("Expires", h.cfg.Now().Add(time.Duration(maxAge)*time.Second).UTC().Format("Mon, 02 Jan 2006 15:04:05")+" GMT")
+		w.Header().Set("Cache-Control", "public, proxy-revalidate, no-transform, max-age="+strconv.Itoa(maxAge))
+	} else {
+		w.Header().Set("Expires", "Thu, 01 Jan 1970 00:00:00 GMT")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
+	}
+	w.Header().Set("Last-Modified", lastModified)
+	// PHP spells the header "ETag". Header.Set canonicalises it to "Etag",
+	// so assign the map key directly to keep the byte-level header spelling.
+	w.Header()["ETag"] = []string{etag}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	disposition := "inline"
+	if download {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Disposition", disposition+`; filename="`+noNS(id)+`";`)
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Type", mime)
+
+	if r.Header.Get("If-None-Match") == etag ||
+		(r.Header.Get("If-None-Match") == "" && r.Header.Get("If-Modified-Since") == lastModified) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if header := r.Header.Get("Range"); strings.HasPrefix(header, "bytes=") {
+		part := strings.SplitN(strings.TrimPrefix(header, "bytes="), ",", 2)[0]
+		bounds := strings.SplitN(part, "-", 2)
+		start, err1 := strconv.Atoi(strings.TrimSpace(bounds[0]))
+		end := len(data) - 1
+		if len(bounds) == 2 && strings.TrimSpace(bounds[1]) != "" {
+			end, err1 = strconv.Atoi(strings.TrimSpace(bounds[1]))
+		}
+		if err1 == nil && start >= 0 && start <= end && end < len(data) {
+			w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(data[start : end+1])
+			return
+		}
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		_, _ = w.Write([]byte("Bad Range Request!"))
+		return
 	}
 	_, _ = w.Write(data)
 }
@@ -157,7 +215,7 @@ func (h *Handler) serveDetail(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Auth != nil {
 		p := h.requestPrincipal(r)
 		if h.cfg.Auth.CheckAccess(r.Context(), wiki.PageID(mediaACLPath(id)), p) < 1 {
-			h.denied(w, r, pageID, "Sorry, you don't have permission to access this page.")
+			h.denied(w, r, pageID, "Sorry, you don't have enough rights to continue.")
 			return
 		}
 	}
@@ -272,6 +330,34 @@ func atoi(s string) int {
 		return 0
 	}
 	return n
+}
+
+// phpIntString mirrors a PHP (int) cast of a request value: leading
+// whitespace/sign and digits are consumed, the rest is ignored.
+func phpIntString(s string) string {
+	s = strings.TrimLeft(s, " \t\n\r\v\f")
+	if s == "" {
+		return "0"
+	}
+	sign := ""
+	if s[0] == '+' || s[0] == '-' {
+		if s[0] == '-' {
+			sign = "-"
+		}
+		s = s[1:]
+	}
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return "0"
+	}
+	n := strings.TrimLeft(s[:i], "0")
+	if n == "" {
+		return "0"
+	}
+	return sign + n
 }
 
 // resizeMedia decodes a raster image and returns a resized (or centre-cropped)

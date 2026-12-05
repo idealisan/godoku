@@ -1,0 +1,99 @@
+    <!DOCTYPE html>
+    <html lang="en" dir="ltr">
+    <head>
+        <meta charset="utf-8"/>
+        <title>DokuWiki Installer</title>
+        <style>
+            body {
+                width: 90%;
+                margin: 0 auto;
+                font: 84% Verdana, Helvetica, Arial, sans-serif;
+            }
+
+            img {
+                border: none
+            }
+
+            br.cl {
+                clear: both;
+            }
+
+            code {
+                font-size: 110%;
+                color: #800000;
+            }
+
+            fieldset {
+                border: none
+            }
+
+            label {
+                display: block;
+                margin-top: 0.5em;
+            }
+
+            select.text, input.text {
+                width: 30em;
+                margin: 0 0.5em;
+            }
+
+            a {
+                text-decoration: none
+            }
+        </style>
+        <script>
+            function acltoggle() {
+                var cb = document.getElementById('acl');
+                var fs = document.getElementById('acldep');
+                if (!cb || !fs) return;
+                if (cb.checked) {
+                    fs.style.display = '';
+                } else {
+                    fs.style.display = 'none';
+                }
+            }
+
+            window.onload = function () {
+                acltoggle();
+                var cb = document.getElementById('acl');
+                if (cb) cb.onchange = acltoggle;
+            };
+        </script>
+    </head>
+    <body style="">
+    <h1 style="float:left">
+        <img src="lib/exe/fetch.php?media=wiki:dokuwiki-128.png"
+             style="vertical-align: middle;" alt="" height="64" width="64"/>
+        DokuWiki Installer    </h1>
+    <div style="float:right; margin: 1em;">
+        <form action="">Choose your language: <select name="l" onchange="submit()"><option value="af" >af</option><option value="ar" >ar</option><option value="az" >az</option><option value="be" >be</option><option value="bg" >bg</option><option value="bn" >bn</option><option value="ca" >ca</option><option value="ca-valencia" >ca-valencia</option><option value="ckb" >ckb</option><option value="cs" >cs</option><option value="cy" >cy</option><option value="da" >da</option><option value="de" >de</option><option value="de-informal" >de-informal</option><option value="el" >el</option><option value="en" selected="selected">en</option><option value="eo" >eo</option><option value="es" >es</option><option value="et" >et</option><option value="eu" >eu</option><option value="fa" >fa</option><option value="fi" >fi</option><option value="fo" >fo</option><option value="fr" >fr</option><option value="gl" >gl</option><option value="he" >he</option><option value="hi" >hi</option><option value="hr" >hr</option><option value="hu" >hu</option><option value="hu-formal" >hu-formal</option><option value="hy" >hy</option><option value="ia" >ia</option><option value="id" >id</option><option value="id-ni" >id-ni</option><option value="is" >is</option><option value="it" >it</option><option value="ja" >ja</option><option value="ka" >ka</option><option value="kk" >kk</option><option value="km" >km</option><option value="ko" >ko</option><option value="ku" >ku</option><option value="la" >la</option><option value="lb" >lb</option><option value="lt" >lt</option><option value="lv" >lv</option><option value="mg" >mg</option><option value="mk" >mk</option><option value="mr" >mr</option><option value="ms" >ms</option><option value="nan" >nan</option><option value="ne" >ne</option><option value="nl" >nl</option><option value="no" >no</option><option value="oc" >oc</option><option value="pl" >pl</option><option value="pt" >pt</option><option value="pt-br" >pt-br</option><option value="ro" >ro</option><option value="ru" >ru</option><option value="si" >si</option><option value="sk" >sk</option><option value="sl" >sl</option><option value="sq" >sq</option><option value="sr" >sr</option><option value="sv" >sv</option><option value="ta" >ta</option><option value="th" >th</option><option value="tr" >tr</option><option value="uk" >uk</option><option value="uz" >uz</option><option value="vi" >vi</option><option value="zh" >zh</option><option value="zh-tw" >zh-tw</option></select> <button type="submit">Update</button></form>    </div>
+    <br class="cl"/>
+
+    <div style="float: right; width: 34%;">
+        <p>This page assists in the first time installation and configuration of <a href="http://dokuwiki.org">Dokuwiki</a>. More info on this installer is available on its own <a href="http://dokuwiki.org/installer">documentation page</a>.</p>
+
+<p>DokuWiki uses ordinary files for the storage of wiki pages and other information associated with those pages (e.g. images, search indexes, old revisions, etc).  In order to operate successfully DokuWiki <strong>must</strong> have write access to the directories that hold those files.  This installer is not capable of setting up directory permissions. That normally needs to be done directly on a command shell or if you are using hosting, through FTP or your hosting control panel (e.g. cPanel).</p>
+
+<p>This installer will setup your DokuWiki configuration for <abbr title="access control list">ACL</abbr>, which in turn allows administrator login and access to DokuWiki's admin menu for installing plugins, managing users, managing access to wiki pages and alteration of configuration settings. It isn't required for DokuWiki to operate, however it will make Dokuwiki easier to administer.</p>
+
+<p>Experienced users or users with special setup requirements should use these links for details concerning <a href="http://dokuwiki.org/install">installation instructions</a> and <a href="http://dokuwiki.org/config">configuration settings</a>.</p>
+        <a style="
+                background: transparent
+                url(data/dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png)
+                left top no-repeat;
+                display: block; width:380px; height:73px; border:none; clear:both;"
+           target="_blank"
+           href="https://www.dokuwiki.org/security#web_access_security"></a>
+    </div>
+
+    <div style="float: left; width: 58%;">
+        <p>The configuration was finished successfully. You may delete the install.php file now. Continue to
+                                 <a href="doku.php?id=wiki:welcome">your new DokuWiki</a>.</p>    </div>
+
+
+    <div style="clear: both">
+        <a href="https://dokuwiki.org/"><img src="lib/tpl/dokuwiki/images/button-dw.png" alt="driven by DokuWiki"/></a>
+        <a href="https://php.net"><img src="lib/tpl/dokuwiki/images/button-php.gif" alt="powered by PHP"/></a>
+    </div>
+    </body>
+    </html>

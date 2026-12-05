@@ -56,6 +56,11 @@ type sectionEdit struct {
 type Info struct {
 	TOC          []TOCItem
 	SectionEdits []sectionEditInfo
+	// TOCEnabled and CacheEnabled mirror $renderer->info['toc'] and
+	// $renderer->info['cache'] (both default true in PHP). The ~~NOTOC~~
+	// and ~~NOCACHE~~ control macros turn them off without emitting output.
+	TOCEnabled   bool
+	CacheEnabled bool
 }
 
 type sectionEditInfo struct {
@@ -102,7 +107,7 @@ func newRenderer(cfg Config) *xhtmlRenderer {
 }
 
 func (r *xhtmlRenderer) documentStart() {
-	r.info.TOC = nil
+	r.info = Info{TOCEnabled: true, CacheEnabled: true}
 }
 
 func (r *xhtmlRenderer) documentEnd() {

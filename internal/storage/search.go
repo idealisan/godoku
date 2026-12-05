@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -16,9 +15,9 @@ import (
 
 // This file implements DokuWiki's fulltext search (inc/Search/*) without
 // reading the binary index files: the searchable tokens are derived from the
-// page sources on disk, which is equivalent as long as every page is indexed
-// (the .indexed marker is checked below). Scores and snippets follow the PHP
-// implementation in inc/Search/FulltextSearch.php and inc/Search/Tokenizer.php.
+// page sources on disk. Go deliberately leaves the PHP-only .indexed marker
+// absent so PHP's indexer can discover Go-written pages. Scores and snippets
+// follow inc/Search/FulltextSearch.php and inc/Search/Tokenizer.php.
 
 // searchStopwords mirrors inc/lang/en/stopwords.txt (the default language).
 var searchStopwords = map[string]bool{
@@ -374,15 +373,9 @@ func (s *Store) Search(ctx context.Context, query string) ([]wiki.SearchHit, err
 		if err != nil {
 			continue
 		}
-		// PHP only searches pages present in the fulltext index (marked by
-		// <id>.indexed). Pages without a marker have not been indexed.
-		indexed, err := s.metaPath(id, ".indexed")
-		if err != nil {
-			continue
-		}
-		if _, err := os.Stat(indexed); err != nil {
-			continue
-		}
+		// Go computes the index from page sources on every search. Unlike
+		// PHP it never writes <id>.indexed (that marker is reserved for the
+		// PHP indexer), so every readable page is searchable here.
 		for _, w := range getWords(text) {
 			if scores[w] == nil {
 				scores[w] = make(map[string]int)

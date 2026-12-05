@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -210,8 +211,15 @@ func (a *Auth) DeleteUsers(ctx context.Context, users []string) ([]string, error
 // returns false without an error, like PHP's auth_login() when no auth
 // plugin is available.
 func (a *Auth) Login(ctx context.Context, user, password string) (bool, error) {
-	if a.cfg.UsersFile == "" && len(a.cfg.Users) == 0 {
+	fail := func() (bool, error) {
+		// PHP's auth_login() logs off on invalid credentials: the old
+		// session cache and credential cookie must not survive a failed
+		// attempt (inc/auth.php:321-327).
+		_ = a.Logoff(ctx)
 		return false, nil
+	}
+	if a.cfg.UsersFile == "" && len(a.cfg.Users) == 0 {
+		return fail()
 	}
 	user = stripControl(user)
 	user = a.cleanUser(user)
@@ -221,22 +229,22 @@ func (a *Auth) Login(ctx context.Context, user, password string) (bool, error) {
 	if !ok {
 		// Prevent timing attacks by verifying against a dummy hash.
 		_, _ = cryptPassword("dummy", PassConfig{Method: "bcrypt", BcryptCost: 4}, "")
-		return false, nil
+		return fail()
 	}
 	if !verifyPassword(password, hash) {
-		return false, nil
+		return fail()
 	}
 
 	name, mail, groups := a.userFields(user)
 	identity := UserInfo{Name: name, Mail: mail, Groups: groups}
 	sid := a.SessionID(ctx)
-	sticky := a.cfg.RememberMe
+	sticky := a.stickyForLogin(ctx)
 	encrypted := authEncrypt([]byte(password), a.cookieSecret(sticky, sid))
 	sum := sha1.Sum(encrypted)
 	a.mu.Lock()
 	a.sessions[sid] = sessionInfo{
 		User: user, PassSHA: hex.EncodeToString(sum[:]),
-		Info: identity, Time: time.Now(),
+		Info: identity, Time: time.Now(), Buid: browserUIDFromContext(ctx),
 	}
 	a.mu.Unlock()
 	// Login sets the principal on the context used by the caller, like PHP's
@@ -270,7 +278,7 @@ func (a *Auth) LoginContext(ctx context.Context, user, password string) (context
 	a.mu.Lock()
 	info := a.sessions[sid]
 	a.mu.Unlock()
-	p := a.principalFor(info.User, info.Info, a.cfg.RememberMe)
+	p := a.principalFor(info.User, info.Info, a.stickyForLogin(ctx))
 	return WithSessionID(WithPrincipal(ctx, p), sid), true, nil
 }
 
@@ -296,6 +304,134 @@ func (a *Auth) Logoff(ctx context.Context) error {
 	a.WritePrincipal(ctx, wiki.Principal{})
 	a.clearCookie(ctx)
 	return nil
+}
+
+// UserChanges are the fields accepted by authplain's modifyUser(). Empty
+// fields leave the corresponding value unchanged; Pass is cleartext and is
+// hashed with auth_cryptPassword() before being written.
+type UserChanges struct {
+	User   string   // new login name (rename)
+	Pass   string   // new cleartext password
+	Name   string   // full name
+	Mail   string   // email address
+	Groups []string // group membership
+}
+
+// ModifyUser updates a user's profile in conf/users.auth.php, mirroring
+// authplain::modifyUser() and inc/auth.php's updateprofile(). The password,
+// if supplied, is cleartext. Renaming is supported via changes.User.
+func (a *Auth) ModifyUser(ctx context.Context, user string, changes UserChanges) error {
+	if a.cfg.UsersFile == "" {
+		return ErrNoUserFile
+	}
+	user = strings.TrimSpace(a.cleanUser(stripControl(user)))
+	if user == "" {
+		return ErrInvalidUser
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	records := a.records
+	if records == nil {
+		var err error
+		records, err = readUserFile(a.cfg.UsersFile)
+		if err != nil {
+			return err
+		}
+	}
+	record, ok := records[user]
+	if !ok {
+		return ErrInvalidUser
+	}
+	if record.Protected {
+		return ErrProtected
+	}
+
+	newUser := user
+	if changes.User != "" {
+		newUser = strings.TrimSpace(a.cleanUser(stripControl(changes.User)))
+		if newUser == "" {
+			return ErrInvalidUser
+		}
+		if newUser != user {
+			if _, exists := records[newUser]; exists {
+				return ErrUserExists
+			}
+		}
+	}
+	if changes.Name != "" {
+		record.Name = strings.TrimSpace(stripControl(changes.Name))
+	}
+	if changes.Mail != "" {
+		record.Mail = strings.TrimSpace(stripControl(changes.Mail))
+	}
+	if changes.Groups != nil {
+		groups := make([]string, 0, len(changes.Groups))
+		for _, g := range changes.Groups {
+			if g = strings.TrimSpace(a.cleanGroup(stripControl(g))); g != "" {
+				groups = append(groups, g)
+			}
+		}
+		record.Groups = groups
+	}
+	pass := record.Pass
+	if changes.Pass != "" {
+		hashed, err := cryptPassword(stripControl(changes.Pass), PassConfig{Method: a.cfg.Passcrypt}, "")
+		if err != nil {
+			return err
+		}
+		pass = hashed
+	}
+	record.Pass = pass
+
+	updated := make(map[string]userRecord, len(records))
+	for name, rec := range records {
+		if name != user {
+			updated[name] = rec
+		}
+	}
+	updated[newUser] = record
+	if err := writeUserFile(a.cfg.UsersFile, updated); err != nil {
+		return err
+	}
+	a.records = updated
+	delete(a.users, user)
+	a.users[newUser] = record.UserInfo
+
+	sid := a.SessionID(ctx)
+	if changes.Pass != "" {
+		// PHP's updateprofile() re-encrypts the new password into the
+		// existing cookie, preserving its sticky bit.
+		if v, ok := ctx.Value(httpContextKey{}).(httpContextValue); ok && v.r != nil && v.w != nil {
+			sticky := false
+			if c, err := v.r.Cookie(a.cookieName(v.r)); err == nil {
+				_, sticky, _ = parseAuthCookie(c.Value)
+			}
+			encrypted := authEncrypt([]byte(changes.Pass), a.cookieSecret(sticky, sid))
+			sum := sha1.Sum(encrypted)
+			a.sessions[sid] = sessionInfo{
+				User: newUser, PassSHA: hex.EncodeToString(sum[:]),
+				Info: record.UserInfo, Time: time.Now(), Buid: browserUID(v.r),
+			}
+			a.writeCookie(ctx, newUser, encrypted, sticky)
+			return nil
+		}
+	}
+	// Without a password change (or without HTTP context) PHP invalidates
+	// the session cache so the next request rechecks the password.
+	if s, ok := a.sessions[sid]; ok {
+		s.Time = time.Time{}
+		a.sessions[sid] = s
+	}
+	return nil
+}
+
+// ModifyUserHTTP attaches w/r to ctx before calling ModifyUser, so a
+// password change refreshes the credential cookie like inc/auth.php's
+// updateprofile() does.
+func (a *Auth) ModifyUserHTTP(ctx context.Context, w http.ResponseWriter, r *http.Request, user string, changes UserChanges) error {
+	return a.ModifyUser(WithHTTPContext(ctx, w, r), user, changes)
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +509,19 @@ func readUserFile(path string) (map[string]userRecord, error) {
 }
 
 func rewriteUserFile(path string, records map[string]userRecord, deleted map[string]bool) error {
+	remaining := make(map[string]userRecord, len(records))
+	for user, record := range records {
+		if !deleted[user] {
+			remaining[user] = record
+		}
+	}
+	return writeUserFile(path, remaining)
+}
+
+// writeUserFile emits the records in lexicographic login-name order. Map
+// iteration order is random in Go, which would otherwise make rewrites of
+// otherwise identical user files differ byte-for-byte and break golden tests.
+func writeUserFile(path string, records map[string]userRecord) error {
 	// Keep the original header lines (comments plus the PHP guard) exactly as
 	// PHP's io_deleteFromFile does when rewriting the file.
 	header := ""
@@ -384,12 +533,15 @@ func rewriteUserFile(path string, records map[string]userRecord, deleted map[str
 			}
 		}
 	}
+	names := make([]string, 0, len(records))
+	for user := range records {
+		names = append(names, user)
+	}
+	sort.Strings(names)
 	var b strings.Builder
 	b.WriteString(header)
-	for user, record := range records {
-		if deleted[user] {
-			continue
-		}
+	for _, user := range names {
+		record := records[user]
 		groups := make([]string, 0, len(record.Groups))
 		groups = append(groups, record.Groups...)
 		b.WriteString(createUserLine(user, record.Pass, record.Name, record.Mail, groups))
@@ -470,14 +622,70 @@ type httpContextValue struct {
 	r *http.Request
 }
 
-func (a *Auth) cookieName() string {
-	// PHP: DOKU_COOKIE = 'DW' . md5(DOKU_REL . (securecookie ? port : '')).
+// cookieName mirrors PHP's DOKU_COOKIE constant from inc/init.php:
+// 'DW' . md5(DOKU_REL . ($conf['securecookie'] ? SERVER_PORT : ”)).
+// securecookie defaults to 1, so the port of the current request is part of
+// the namespace. Both the credential cookie and the anonymous breadcrumb
+// cookie use this name, so they must agree on the derived port.
+func (a *Auth) cookieName(r *http.Request) string {
 	base := a.cfg.BasePath
 	if base == "" {
 		base = "/"
 	}
+	if r != nil {
+		base += serverPortFromRequest(r)
+	}
 	sum := md5.Sum([]byte(base))
 	return "DW" + hex.EncodeToString(sum[:])
+}
+
+// serverPortFromRequest derives PHP's $_SERVER['SERVER_PORT']: an explicit
+// port in the URL or Host header, falling back to the scheme's default port.
+func serverPortFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if port := r.URL.Port(); port != "" {
+		return port
+	}
+	if i := strings.LastIndexByte(r.Host, ':'); i >= 0 && !strings.HasSuffix(r.Host, "]") {
+		return r.Host[i+1:]
+	}
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return "443"
+	}
+	return "80"
+}
+
+// stickyForLogin decides whether a login issues a year-long cookie. When the
+// HTTP request is available the form's "r" checkbox is authoritative: it is
+// the per-login choice made by the user, independent of the site-wide
+// configuration default. RememberMe is only a fallback for callers that log
+// in without a request (e.g. direct API/unit usage).
+func (a *Auth) stickyForLogin(ctx context.Context) bool {
+	if v, ok := ctx.Value(httpContextKey{}).(httpContextValue); ok && v.r != nil {
+		return stickyFromContext(ctx)
+	}
+	return a.cfg.RememberMe
+}
+
+// stickyFromContext reads the login form's "r" checkbox, matching PHP's
+// $INPUT->bool('r') in inc/auth.php:94-124. A checkbox that is not ticked is
+// absent from the form and therefore means "session cookie only".
+func stickyFromContext(ctx context.Context) bool {
+	v, ok := ctx.Value(httpContextKey{}).(httpContextValue)
+	if !ok || v.r == nil {
+		return false
+	}
+	value := v.r.FormValue("r")
+	return value != "" && value != "0" && !strings.EqualFold(value, "false")
+}
+
+func browserUIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(httpContextKey{}).(httpContextValue); ok {
+		return browserUID(v.r)
+	}
+	return ""
 }
 
 // WritePrincipal stores p on the context's request when HTTP context is
@@ -513,7 +721,7 @@ func (a *Auth) writeCookie(ctx context.Context, user string, encrypted []byte, s
 		maxAge = 60 * 60 * 24 * 365
 	}
 	http.SetCookie(v.w, &http.Cookie{
-		Name: a.cookieName(), Value: cookie, Path: path, HttpOnly: true,
+		Name: a.cookieName(v.r), Value: cookie, Path: path, HttpOnly: true,
 		MaxAge: maxAge, SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -528,7 +736,7 @@ func (a *Auth) clearCookie(ctx context.Context) {
 		path = "/"
 	}
 	http.SetCookie(v.w, &http.Cookie{
-		Name: a.cookieName(), Value: "", Path: path, HttpOnly: true,
+		Name: a.cookieName(v.r), Value: "", Path: path, HttpOnly: true,
 		Expires: time.Unix(1, 0), MaxAge: -1,
 	})
 }

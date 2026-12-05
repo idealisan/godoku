@@ -13,11 +13,17 @@ type inlineParser struct {
 }
 
 var (
-	reBracketLink       = regexp.MustCompile(`(?s)\[\[[^\]]*\]\]`)
-	reMedia             = regexp.MustCompile(`(?s)\{\{(?:[^\}]|\}[^\}])*\}\}`)
-	reEmail             = regexp.MustCompile(`<[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}>`)
-	reNowiki            = regexp.MustCompile(`(?s)<nowiki>(.*?)</nowiki>`)
-	reNowikiAlt         = regexp.MustCompile(`(?s)%%(.*?)%%`)
+	reBracketLink = regexp.MustCompile(`(?s)\[\[[^\]]*\]\]`)
+	reMedia       = regexp.MustCompile(`(?s)\{\{(?:[^\}]|\}[^\}])*\}\}`)
+	reEmail       = regexp.MustCompile(`<[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}>`)
+	reNowiki      = regexp.MustCompile(`(?s)<nowiki>(.*?)</nowiki>`)
+	reNowikiAlt   = regexp.MustCompile(`(?s)%%(.*?)%%`)
+	// Control macros from inc/Parsing/ParserMode/{Notoc,Nocache}.php and the
+	// substitution plugin from lib/plugins/info/syntax.php. They are special
+	// patterns connected to every lexer mode, so they work inline.
+	reNotoc             = regexp.MustCompile(`~~NOTOC~~`)
+	reNocache           = regexp.MustCompile(`~~NOCACHE~~`)
+	reInfoMacro         = regexp.MustCompile(`~~INFO:(\w+)~~`)
 	reLinebreak         = regexp.MustCompile(`\x5C{2}`)
 	reInlineCodeOpen    = regexp.MustCompile(`^<(?:code|file)(?:\s[^>]*)?>`)
 	reInlineCodeOpenAny = regexp.MustCompile(`<(?:code|file)(?:\s[^>]*)?>`)
@@ -163,6 +169,39 @@ func (p *inlineParser) parseInline(s string, base int) []instruction {
 		if m := reNowikiAlt.FindStringSubmatchIndex(s[i:]); m != nil && m[0] == 0 {
 			flush(i)
 			out = append(out, call("unformatted", base+i, s[i+m[2]:i+m[3]]))
+			i += m[1]
+			cdataStart = i
+			continue
+		}
+
+		// Control macros emit no output; they only flip renderer info flags.
+		if m := reNotoc.FindStringIndex(s[i:]); m != nil && m[0] == 0 {
+			flush(i)
+			out = append(out, call("notoc", base+i))
+			i += m[1]
+			cdataStart = i
+			continue
+		}
+		if m := reNocache.FindStringIndex(s[i:]); m != nil && m[0] == 0 {
+			flush(i)
+			out = append(out, call("nocache", base+i))
+			i += m[1]
+			cdataStart = i
+			continue
+		}
+		// ~~INFO:key~~: substitution plugin, key lowercased by handle().
+		if m := reInfoMacro.FindStringSubmatchIndex(s[i:]); m != nil && m[0] == 0 {
+			flush(i)
+			out = append(out, call("info", base+i, strings.ToLower(s[i+m[2]:i+m[3]])))
+			i += m[1]
+			cdataStart = i
+			continue
+		}
+		// RSS must be matched before the generic {{media}} pattern.
+		if m := reRSSLine.FindStringIndex(s[i:]); m != nil && m[0] == 0 {
+			link, params := parseRSSParams(s[i+len("{{rss>") : i+m[1]-len("}}")])
+			flush(i)
+			out = append(out, call("rss", base+i, link, params))
 			i += m[1]
 			cdataStart = i
 			continue
@@ -425,7 +464,10 @@ func openCallName(kind string) string {
 func isSpaceByte(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
 
 func isWordByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '?'
+	// PHP's acronym mode builds one token per configured acronym; conf/
+	// acronyms.conf contains entries with punctuation ("TL;DR", "WTF?"),
+	// so those characters must remain part of the scanned word.
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '?' || b == ';'
 }
 
 func isBoundary(b byte) bool {

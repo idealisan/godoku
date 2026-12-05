@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/idealisan/godoku/internal/auth"
 	"github.com/idealisan/godoku/internal/wiki"
 )
 
@@ -31,6 +32,7 @@ func (h *Handler) renderUserAction(w http.ResponseWriter, r *http.Request, act, 
 		return
 	case "logout":
 		h.logoutAction(w, r, id, &b)
+		return
 	case "register":
 		h.registerAction(w, r, id, &b)
 		return
@@ -123,18 +125,25 @@ func (h *Handler) loginAction(w http.ResponseWriter, r *http.Request, id string,
 	user := strings.TrimSpace(r.Form.Get("u"))
 	pass := r.Form.Get("p")
 	if r.Method == http.MethodPost && user != "" && pass != "" {
-		ok, next, err := h.login(r, user, pass)
+		ok, _, err := h.login(r, user, pass)
 		if err != nil {
 			h.handlerError(w, r, err)
 			return
 		}
 		if ok {
-			r = next
-			b.WriteString(msgArea("info", "You are now logged in as "+user+"."))
-			h.renderWithBody(w, r, id, "show", b.String())
+			// PHP's Login action throws ActionException once REMOTE_USER is
+			// set; for POST requests the router turns that into a 302 to
+			// the current page (Action\Redirect).
+			w.Header().Set("Location", h.siteURL+strings.TrimPrefix(h.wl(id, "", "&"), "/"))
+			w.WriteHeader(http.StatusFound)
 			return
 		}
-		b.WriteString(msgArea("error", "Sorry, those credentials did not match."))
+		// PHP's auth_login() calls http_status(403, 'Login failed') and
+		// reports $lang['badlogin'] before showing the login form again.
+		b.WriteString(msgArea("error", "Sorry, username or password was wrong."))
+		b.WriteString(h.loginForm(id))
+		h.renderWithBodyStatus(w, r, id, "login", b.String(), http.StatusForbidden)
+		return
 	}
 	b.WriteString(h.loginForm(id))
 	h.renderWithBody(w, r, id, "login", b.String())
@@ -145,13 +154,32 @@ func (h *Handler) loginForm(id string) string {
 }
 
 func (h *Handler) logoutAction(w http.ResponseWriter, r *http.Request, id string, b *strings.Builder) {
+	// PHP's AbstractUserAction requires a logged-in user; an anonymous
+	// do=logout falls back to the normal page (status 200).
+	p := h.principal(r)
+	if p.User == "" {
+		h.renderPage(w, r, id, "show")
+		return
+	}
+	_ = r.ParseForm()
+	if h.securityToken(r) != r.Form.Get("sectok") {
+		b.WriteString(msgArea("error", "Security Token did not match. Possible CSRF attack."))
+		h.renderWithBody(w, r, id, "show", b.String())
+		return
+	}
 	if h.auth() != nil {
-		if err := h.auth().Logoff(r.Context()); err != nil {
+		// Without the HTTP context the auth backend cannot emit the
+		// Set-Cookie that clears the credential cookie: Logoff would be a
+		// silent no-op in the browser.
+		ctx := auth.WithHTTPContext(r.Context(), w, r)
+		if err := h.auth().Logoff(ctx); err != nil {
 			h.handlerError(w, r, err)
 			return
 		}
 	}
-	b.WriteString(`<p>You are now logged out.</p>`)
+	// PHP sends an absolute URL (wl(..., true, '&')).
+	w.Header().Set("Location", h.siteURL+strings.TrimPrefix(h.wl(id, "login", "&"), "/"))
+	w.WriteHeader(http.StatusFound)
 }
 
 func (h *Handler) registerAction(w http.ResponseWriter, r *http.Request, id string, b *strings.Builder) {
@@ -236,6 +264,25 @@ func (h *Handler) profileAction(w http.ResponseWriter, r *http.Request, id strin
 	}
 	info := h.userInfo(r.Context(), p.User)
 	name, email := info.Name, info.Mail
+	if err := r.ParseForm(); err == nil && r.Method == http.MethodPost && r.Form.Get("save") != "" {
+		if a, ok := h.auth().(*auth.Auth); ok {
+			changes := auth.UserChanges{
+				Name: r.Form.Get("fullname"),
+				Mail: r.Form.Get("email"),
+				Pass: r.Form.Get("newpass"),
+				User: r.Form.Get("login"),
+			}
+			if r.Form.Get("newpass") != "" && r.Form.Get("newpass") != r.Form.Get("passchk") {
+				b.WriteString(msgArea("error", "The two new passwords do not match."))
+			} else if err := a.ModifyUserHTTP(r.Context(), w, r, p.User, changes); err != nil {
+				b.WriteString(msgArea("error", err.Error()))
+			} else {
+				b.WriteString(msgArea("info", "Your user profile has been updated."))
+				info = h.userInfo(r.Context(), p.User)
+				name, email = info.Name, info.Mail
+			}
+		}
+	}
 	b.WriteString(`<form id="dw__profile" method="post" action="` + h.wl(id, "profile", "&amp;") + `" accept-charset="utf-8"><fieldset><legend>User Profile</legend><label class="block"><span>Full name</span><input name="fullname" type="text" class="edit" value="` + hsc(name) + `" /></label><label class="block"><span>Email</span><input name="email" type="text" class="edit" value="` + hsc(email) + `" /></label><button type="submit" name="save" value="1">Save</button></fieldset></form>`)
 	h.renderWithBody(w, r, id, "profile", b.String())
 }

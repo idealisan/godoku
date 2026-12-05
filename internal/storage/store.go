@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/idealisan/godoku/internal/wiki"
@@ -34,6 +35,10 @@ type Store struct {
 	// "latest" revision, produce duplicate timestamps and overwrite each
 	// other's attic files.
 	pageLocks sync.Map // map[wiki.PageID]*sync.Mutex
+
+	// lockTimeNS is the lock expiry in nanoseconds (0 = default 15 minutes),
+	// mirroring conf['locktime'] used by checklock().
+	lockTimeNS atomic.Int64
 }
 
 // pageLock returns the per-page mutex used to serialize a page's writes.
@@ -43,10 +48,6 @@ func (s *Store) pageLock(id wiki.PageID) *sync.Mutex {
 }
 
 var _ wiki.Store = (*Store)(nil)
-
-// indexerVersion mirrors INDEXER_VERSION in inc/Search/Indexer.php. It is the
-// contents of data/meta/<id>.indexed written after a page is indexed.
-const indexerVersion = "9"
 
 // NewStore creates a Store rooted at dataDir (the directory containing
 // pages/, meta/, attic/ and locks/).
@@ -135,8 +136,9 @@ func (s *Store) ReadPage(ctx context.Context, id wiki.PageID, rev int64) (string
 }
 
 // WritePage stores wiki source for id. It mirrors PageFile::saveWikiText():
-// archive the previous revision, append a changelog entry, update the meta
-// file and write the indexer marker, exactly like the PHP original.
+// write the page, archive that revision, append a changelog entry and update
+// the meta file, exactly like the PHP original. The .indexed marker is left
+// absent because only PHP's indexer may claim a page is indexed.
 func (s *Store) WritePage(ctx context.Context, id wiki.PageID, text string, edit wiki.PageEdit) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
@@ -231,21 +233,23 @@ func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit 
 		sizeChange = -currentSize
 	}
 
-	// --- archive the previous revision (complete file) -------------------
-	if exists {
-		oldRev := int64(0)
-		if info, err := os.Stat(path); err == nil {
-			oldRev = info.ModTime().Unix()
-		}
-		if oldRev != 0 {
-			if err := s.writeAttic(cleaned, oldRev, []byte(currentContent)); err != nil {
+	// --- write the current page file (or remove it on delete) ------------
+	// PHP's PageFile::saveWikiText() writes the new content first and then
+	// calls saveOldRevision(), which archives whatever is in the page file at
+	// its current mtime. The changelog date is that same mtime, so after every
+	// edit the newest revision is present in the attic and readable through
+	// rawWiki($id, $rev). Deletion touches the file before archiving the old
+	// content at the new revision, then unlinks it.
+	if changeType == "D" {
+		if exists {
+			t := time.Unix(timestamp, 0)
+			if err := os.Chtimes(path, t, t); err != nil {
+				return &PathError{Op: "chtimes", Path: path, Err: err}
+			}
+			if err := s.writeAttic(cleaned, timestamp, []byte(currentContent)); err != nil {
 				return err
 			}
 		}
-	}
-
-	// --- write the current page file (or remove it on delete) ------------
-	if changeType == "D" {
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return &PathError{Op: "remove", Path: path, Err: err}
 		}
@@ -261,14 +265,8 @@ func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit 
 		if err := os.Chtimes(path, time.Unix(timestamp, 0), time.Unix(timestamp, 0)); err != nil {
 			return &PathError{Op: "chtimes", Path: path, Err: err}
 		}
-		// PHP's PageFile::saveWikiText() calls saveOldRevision() immediately
-		// after io_writeWikiPage(), so even the first revision has a copy in
-		// the attic. The archived revision is the page file's mtime, which is
-		// the same timestamp used by the changelog entry.
-		if !exists {
-			if err := s.writeAttic(cleaned, timestamp, []byte(text)); err != nil {
-				return err
-			}
+		if err := s.writeAttic(cleaned, timestamp, []byte(text)); err != nil {
+			return err
 		}
 	}
 
@@ -290,14 +288,41 @@ func (s *Store) savePage(ctx context.Context, id wiki.PageID, text string, edit 
 		return err
 	}
 
-	// --- write the indexer marker ----------------------------------------
+	// --- indexer marker --------------------------------------------------
+	// PHP's Indexer::needsIndexing() trusts <id>.indexed and skips any page
+	// whose marker carries the current INDEXER_VERSION. Since Go never writes
+	// the real data/index files, writing that marker makes Go-created pages
+	// invisible to PHP search forever. Leave it absent and clear any stale
+	// marker written by an older Go build so PHP reindexes the page.
+	// PHP's io_sweepNS() also removes namespaces emptied by a deletion.
 	if changeType == "D" {
-		if indexed, err := s.metaPath(cleaned, ".indexed"); err == nil {
-			_ = os.Remove(indexed)
-		}
-		return nil
+		s.sweepEmptyNamespaces(cleaned)
 	}
-	return s.writeIndexed(cleaned)
+	if indexed, err := s.metaPath(cleaned, ".indexed"); err == nil {
+		_ = os.Remove(indexed)
+	}
+	return nil
+}
+
+// sweepEmptyNamespaces mirrors io_sweepNS($id, 'datadir'/'mediadir'): after a
+// page deletion it removes every now-empty namespace directory, innermost
+// first. A non-empty directory stops the sweep.
+func (s *Store) sweepEmptyNamespaces(id wiki.PageID) {
+	clean := CleanIDWithConfig(string(id), s.cfg)
+	for ns := clean; ; {
+		i := strings.LastIndex(ns, ":")
+		if i < 0 {
+			break
+		}
+		ns = ns[:i]
+		rel, err := encodeFNSegment(strings.ReplaceAll(ns, ":", "/"), s.cfg.fnEncode())
+		if err != nil {
+			return
+		}
+		for _, base := range []string{"pages", "media"} {
+			_ = os.Remove(filepath.Join(s.dataDir, base, filepath.FromSlash(rel)))
+		}
+	}
 }
 
 // PageExists reports whether a page file exists for id. When rev is non-zero
@@ -762,7 +787,27 @@ func (s *Store) ListMediaRevisions(ctx context.Context, id string) ([]wiki.Media
 	return revs, nil
 }
 
+// SetLockTime configures the lock expiry, mirroring conf['locktime'] used by
+// PHP's checklock(). The default is 15 minutes; non-positive values restore
+// the default.
+func (s *Store) SetLockTime(d time.Duration) {
+	if d <= 0 {
+		s.lockTimeNS.Store(0)
+		return
+	}
+	s.lockTimeNS.Store(int64(d))
+}
+
+func (s *Store) lockTime() time.Duration {
+	if ns := s.lockTimeNS.Load(); ns != 0 {
+		return time.Duration(ns)
+	}
+	return 15 * time.Minute
+}
+
 // Lock creates data/locks/<md5(id)>.lock and returns an idempotent unlocker.
+// The lock file records the owner in PHP's format so checklock()/unlock() can
+// recognise an edit session from another process.
 func (s *Store) Lock(ctx context.Context, id wiki.PageID) (wiki.UnlockFunc, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
@@ -771,7 +816,8 @@ func (s *Store) Lock(ctx context.Context, id wiki.PageID) (wiki.UnlockFunc, erro
 	if err != nil {
 		return nil, err
 	}
-	acquired, ok, err := AcquireLockAt(path)
+	owner := lockOwnerFromContext(ctx)
+	acquired, ok, err := AcquireLockAtWithOwner(path, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -784,13 +830,26 @@ func (s *Store) Lock(ctx context.Context, id wiki.PageID) (wiki.UnlockFunc, erro
 			return nil
 		}
 		once = true
+		// Do not release a lock that has since been re-acquired by someone
+		// else, just like PHP's unlock().
+		data, err := os.ReadFile(acquired)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return &PathError{Op: "read", Path: acquired, Err: err}
+		}
+		ip, session := parseLockFile(data)
+		if !owner.ownsForUnlock(ip, session) {
+			return nil
+		}
 		return ReleaseLock(acquired)
 	}, nil
 }
 
-// IsLocked reports whether a lock file exists for id. PHP's checklock() also
-// removes stale lock files (older than conf['locktime'], 15 minutes by
-// default); we mirror that behaviour with a 15-minute expiry.
+// IsLocked reports whether a lock file exists for id and belongs to another
+// user. PHP's checklock() removes stale lock files (older than conf['locktime'],
+// 15 minutes by default) and treats the caller's own lock as unlocked.
 func (s *Store) IsLocked(ctx context.Context, id wiki.PageID) (bool, error) {
 	if err := checkCtx(ctx); err != nil {
 		return false, err
@@ -806,13 +865,21 @@ func (s *Store) IsLocked(ctx context.Context, id wiki.PageID) (bool, error) {
 		}
 		return false, &PathError{Op: "stat", Path: path, Err: err}
 	}
-	if time.Since(info.ModTime()) > 15*time.Minute {
+	if time.Since(info.ModTime()) > s.lockTime() {
 		if err := ReleaseLock(path); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
-	return true, nil
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, &PathError{Op: "read", Path: path, Err: err}
+	}
+	ip, session := parseLockFile(data)
+	return !lockOwnerFromContext(ctx).ownsForCheck(ip, session), nil
 }
 
 // ForceUnlock removes a lock file regardless of who acquired it, mirroring
@@ -990,9 +1057,9 @@ func formatChangesLine(e ChangesEntry) string {
 		strip.Replace(e.Extra),
 		"",
 	}
-	if e.SizeChange != 0 {
-		fields[7] = strconv.FormatInt(e.SizeChange, 10)
-	}
+	// PHP's buildLogLine() implodes the integer sizechange directly, so a
+	// same-length edit writes "0" (not an empty field).
+	fields[7] = strconv.FormatInt(e.SizeChange, 10)
 	return strings.Join(fields, "\t") + "\n"
 }
 
@@ -1121,7 +1188,7 @@ func (s *Store) updatePageMeta(ctx context.Context, id wiki.PageID, entry Change
 			newPers = phpArraySet(newPers, phpString("creator"), phpString(""))
 		}
 		// updateMetadata() writes last_change last, after user/creator.
-		newPers = phpArraySet(newPers, phpString("last_change"), lastChangeValue(entry))
+		newPers = phpArraySet(newPers, phpString("last_change"), lastChangeValue(entry, true))
 		pers = newPers
 
 		text, _ := s.ReadPage(ctx, id, 0)
@@ -1146,7 +1213,7 @@ func (s *Store) updatePageMeta(ctx context.Context, id wiki.PageID, entry Change
 		} else {
 			newCur = phpArraySet(newCur, phpString("creator"), phpString(""))
 		}
-		newCur = phpArraySet(newCur, phpString("last_change"), lastChangeValue(entry))
+		newCur = phpArraySet(newCur, phpString("last_change"), lastChangeValue(entry, true))
 		if rm.Title != "" {
 			newCur = phpArraySet(newCur, phpString("title"), phpString(rm.Title))
 		}
@@ -1186,8 +1253,10 @@ func setDateField(v PHPValue, key string, value int64, modifiedAfter bool) PHPVa
 
 // lastChangeValue builds the 9-key array DokuWiki stores in last_change.
 // From the reference PHP, addLogEntry() normalises the log entry and drops
-// any transient "timestamp" key before updateMetadata() writes it.
-func lastChangeValue(e ChangesEntry) PHPValue {
+// any transient "timestamp" key before updateMetadata() writes it. A real
+// edit always has an integer sizechange (i:0 for a same-length edit); the
+// empty string is only used by metadata synthesised without an edit.
+func lastChangeValue(e ChangesEntry, hasSizeChange bool) PHPValue {
 	v := PHPValue{Type: 'a'}
 	for _, k := range []string{"date", "ip", "type", "id", "user", "sum", "extra", "sizechange"} {
 		v = phpArrayAdd(v, phpString(k), PHPValue{Type: 'N'})
@@ -1199,7 +1268,7 @@ func lastChangeValue(e ChangesEntry) PHPValue {
 	v = phpArraySet(v, phpString("user"), phpString(e.User))
 	v = phpArraySet(v, phpString("sum"), phpString(e.Summary))
 	v = phpArraySet(v, phpString("extra"), phpString(e.Extra))
-	if e.SizeChange != 0 {
+	if hasSizeChange || e.SizeChange != 0 {
 		v = phpArraySet(v, phpString("sizechange"), phpInt(e.SizeChange))
 	} else {
 		v = phpArraySet(v, phpString("sizechange"), phpString(""))
@@ -1212,20 +1281,16 @@ func purgeCurrent(v PHPValue) PHPValue {
 	if v.Type != 'a' {
 		return PHPValue{Type: 'a'}
 	}
+	// p_purge_metadata() checks isset($meta[$key]) on the outer metadata
+	// array, whose only top-level keys are "current" and "persistent". None
+	// of the current fields match, so every field is set to '' -- including
+	// the array-valued ones. (Verified against the PHP reference.)
 	for i, k := range v.Keys {
 		if k.Type == 's' {
 			v.Vals[i] = phpString("")
 		}
 	}
 	return v
-}
-
-func (s *Store) writeIndexed(id wiki.PageID) error {
-	path, err := s.metaPath(id, ".indexed")
-	if err != nil {
-		return err
-	}
-	return atomicWrite(path, []byte(indexerVersion), 0o644)
 }
 
 func (s *Store) writeMediaAttic(id wiki.PageID, rev int64, current string) error {
@@ -1330,8 +1395,14 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// AcquireLockAt creates a lock file at an exact path with O_EXCL.
+// AcquireLockAt creates a lock file at an exact path with O_EXCL and writes
+// an anonymous owner, matching PHP's "clientIP()\nSessionID()" format.
 func AcquireLockAt(path string) (string, bool, error) {
+	return AcquireLockAtWithOwner(path, LockOwner{})
+}
+
+// AcquireLockAtWithOwner is AcquireLockAt with explicit ownership information.
+func AcquireLockAtWithOwner(path string, owner LockOwner) (string, bool, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", false, err
 	}
@@ -1341,6 +1412,10 @@ func AcquireLockAt(path string) (string, bool, error) {
 			return path, false, nil
 		}
 		return "", false, err
+	}
+	if _, err := f.WriteString(lockFileContent(owner)); err != nil {
+		f.Close()
+		return path, false, &PathError{Op: "write", Path: path, Err: err}
 	}
 	if err := f.Close(); err != nil {
 		return path, false, err

@@ -111,6 +111,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hh.serveFetch(w, r)
 	case strings.HasPrefix(path, "/lib/exe/detail.php"):
 		hh.serveDetail(w, r)
+	case strings.HasPrefix(path, "/lib/exe/ajax.php"):
+		hh.serveAjax(w, r)
+	case strings.HasPrefix(path, "/data/dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png"):
+		hh.serveDontPanic(w, r)
+	case strings.HasPrefix(path, "/install.php"):
+		hh.serveInstall(w, r)
 	case strings.HasPrefix(path, "/lib/exe/css.php"),
 		strings.HasPrefix(path, "/lib/exe/js.php"),
 		strings.HasPrefix(path, "/lib/exe/jquery.php"),
@@ -314,6 +320,18 @@ func (h *Handler) dispatch(w http.ResponseWriter, r *http.Request, act, id strin
 		"save": true, "draftdel": true, "revert": true, "profile_delete": true,
 	}
 	if writeActions[act] && r.Method != http.MethodPost {
+		h.renderPage(w, r, id, "show")
+		return
+	}
+	// PHP's AbstractAclAction (and its AbstractUserAction children) throws
+	// ActionAclRequiredException when useacl is off or no auth backend is
+	// installed; the router falls back to the plain show action.
+	aclActions := map[string]bool{
+		"login": true, "logout": true, "register": true, "resendpwd": true,
+		"profile": true, "profile_delete": true, "subscribe": true,
+		"authtoken": true, "admin": true,
+	}
+	if aclActions[act] && (!h.cfg.UseACL || h.cfg.Auth == nil) {
 		h.renderPage(w, r, id, "show")
 		return
 	}
@@ -825,7 +843,20 @@ func withTitleID(id string) bodyOption {
 	return func(m *templateModel) { m.titleID = id }
 }
 
+// withCrumbs supplies the breadcrumb trace for action pages that render the
+// normal page skeleton (e.g. an unknown action).
+func withCrumbs(crumbs []string) bodyOption {
+	return func(m *templateModel) { m.crumbs = crumbs }
+}
+
 func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act, body string, opts ...bodyOption) {
+	h.renderWithBodyStatus(w, r, id, act, body, 0, opts...)
+}
+
+// renderWithBodyStatus is renderWithBody with an explicit response status,
+// used by actions that must mirror PHP's http_status() calls (e.g. 403 on a
+// failed login).
+func (h *Handler) renderWithBodyStatus(w http.ResponseWriter, r *http.Request, id, act, body string, status int, opts ...bodyOption) {
 	principal := h.requestPrincipal(r)
 	// PHP action pages still render tpl_pageinfo() for the current page, so
 	// fill the same docInfo fields the show path uses. The editor is derived
@@ -848,6 +879,9 @@ func (h *Handler) renderWithBody(w http.ResponseWriter, r *http.Request, id, act
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Vary", "Cookie")
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	if status != 0 {
+		w.WriteHeader(status)
+	}
 	_, _ = w.Write(h.render(model))
 }
 

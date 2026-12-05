@@ -120,30 +120,11 @@ func unlockPage(ctx context.Context, s *Server, id wiki.PageID) error {
 	return nil
 }
 
-// indexedPages returns the set of page ids that have a .indexed marker in
-// data/meta/. DokuWiki's MetadataSearch only searches indexed pages, so this
-// is required for byte-compatible backlinks/mediause results.
-func indexedPages(s *Server) map[string]bool {
-	out := make(map[string]bool)
-	store, ok := s.Store.(interface{ DataDir() string })
-	if !ok {
-		return out
-	}
-	metaDir := filepath.Join(store.DataDir(), "meta")
-	_ = filepath.WalkDir(metaDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".indexed") {
-			return nil
-		}
-		rel, err := filepath.Rel(metaDir, path)
-		if err != nil {
-			return nil
-		}
-		id := strings.ReplaceAll(strings.TrimSuffix(filepath.ToSlash(rel), ".indexed"), "/", ":")
-		if strings.HasSuffix(id, "/_dokuwiki") {
-			return nil
-		}
-		out[id] = true
-		return nil
-	})
-	return out
+// readablePages returns the ids that can actually be read as pages. PHP's
+// indexer no longer leaves .indexed markers for pages written by godoku, so
+// filtering on those markers would silently hide every page created through
+// the Go API. Store.ListPages already enumerates the real page tree, and a
+// ReadPage attempt below discards anything unreadable.
+func readablePages(ctx context.Context, s *Server) ([]wiki.PageID, error) {
+	return s.Store.ListPages(ctx, "")
 }

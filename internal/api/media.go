@@ -267,16 +267,12 @@ func sGetMediaUsage(ctx context.Context, args []Value) (Value, error) {
 	if err != nil || !info.Exists {
 		return Nil(), &RemoteError{Code: 221, Message: "The requested media file (revision) does not exist"}
 	}
-	ids, err := s.Store.ListPages(ctx, "")
+	ids, err := readablePages(ctx, s)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
-	indexed := indexedPages(s)
 	out := make([]Value, 0)
 	for _, page := range ids {
-		if !indexed[string(page)] {
-			continue
-		}
 		text, err := s.Store.ReadPage(ctx, page, 0)
 		if err != nil {
 			continue

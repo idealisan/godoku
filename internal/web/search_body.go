@@ -46,6 +46,17 @@ func (h *Handler) renderSearch(w http.ResponseWriter, r *http.Request, id string
 	}); ok {
 		hits, _ = s.Search(r.Context(), query)
 	}
+	// Apply the same index filter as the result body so namespace counts
+	// reflect the hits PHP's index actually returns.
+	if indexed := indexedPages(h); indexed != nil {
+		filtered := hits[:0]
+		for _, hit := range hits {
+			if indexed[string(hit.ID)] {
+				filtered = append(filtered, hit)
+			}
+		}
+		hits = filtered
+	}
 	b.WriteString(h.searchForm(id, query, hits))
 	b.WriteString(h.searchResults(r.Context(), query))
 	h.renderWithBody(w, r, id, "search", b.String())
@@ -163,6 +174,9 @@ func (h *Handler) searchForm(id, query string, hits []wiki.SearchHit) string {
 func (h *Handler) searchResults(ctx context.Context, query string) string {
 	pages, _ := h.cfg.Store.ListPages(ctx, "")
 	sort.Slice(pages, func(i, j int) bool { return pages[i] < pages[j] })
+	// PHP searches only pages present in its index. When the index has no
+	// markers at all (e.g. a fresh Go-written wiki) search every readable
+	// page instead of returning nothing.
 	indexed := indexedPages(h)
 	term := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(query) + `\b`)
 	var quick []string
@@ -222,31 +236,6 @@ func (h *Handler) searchResults(ctx context.Context, query string) string {
 	}
 	b.WriteString(`</dl></div>`)
 	return b.String()
-}
-
-// indexedPages returns the set of pages present in the search index (PHP's
-// Indexer uses data/meta/<page>.indexed files). A nil set means no index
-// information is available and all pages are searched.
-func indexedPages(h *Handler) map[string]bool {
-	store, ok := h.cfg.Store.(interface{ DataDir() string })
-	if !ok {
-		return nil
-	}
-	root := filepath.Join(store.DataDir(), "meta")
-	out := map[string]bool{}
-	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(info.Name(), ".indexed") {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return nil
-		}
-		id := strings.TrimSuffix(strings.ReplaceAll(rel, string(os.PathSeparator), ":"), ".indexed")
-		out[id] = true
-		return nil
-	})
-	return out
 }
 
 // searchSnippet implements the single-term case of FulltextSearch::snippet().
@@ -312,4 +301,33 @@ func timeAgo(now time.Time, ts int64) string {
 	default:
 		return fmt.Sprintf("%d seconds ago", ago)
 	}
+}
+
+// indexedPages returns the pages in PHP's search index when that index is
+// available. A nil set means "no index information": search every page.
+// This keeps byte parity with PHP for an existing installation while still
+// finding pages written by Go (which no longer emits .indexed markers).
+func indexedPages(h *Handler) map[string]bool {
+	store, ok := h.cfg.Store.(interface{ DataDir() string })
+	if !ok || store.DataDir() == "" {
+		return nil
+	}
+	root := filepath.Join(store.DataDir(), "meta")
+	out := map[string]bool{}
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || !strings.HasSuffix(info.Name(), ".indexed") {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return nil
+		}
+		id := strings.TrimSuffix(strings.ReplaceAll(rel, string(os.PathSeparator), ":"), ".indexed")
+		out[id] = true
+		return nil
+	})
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

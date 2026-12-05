@@ -191,17 +191,17 @@ func TestPHPReadbackGolden(t *testing.T) {
 		t.Errorf("attic = %q, %v", data, err)
 	}
 	indexed, _ := s.metaPath("test:golden", ".indexed")
-	if got := string(mustRead(t, indexed)); got != "9" {
-		t.Errorf("indexed = %q, want 9", got)
+	if _, err := os.Stat(indexed); !os.IsNotExist(err) {
+		t.Errorf("unexpected .indexed marker: %v", err)
 	}
 
-	// The version history must expose both revisions to PHP's
-	// wiki.getPageVersions (which reads the local changelog).
+	// The version history must expose the older revisions to PHP's
+	// wiki.getPageVersions (which skips the current revision).
 	revs, err := s.ListRevisions(ctx, "test:golden")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(revs) != 1 || revs[0].Rev != 1796401695 {
+	if len(revs) != 2 || revs[0].Rev != 1796401696 || revs[1].Rev != 1796401695 {
 		t.Fatalf("revisions = %+v", revs)
 	}
 	info, err := s.PageInfo(ctx, "test:golden")

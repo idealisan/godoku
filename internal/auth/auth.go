@@ -73,8 +73,9 @@ type Config struct {
 	// MetaDir is the DokuWiki data/meta directory containing _htcookiesalt2.
 	// When set, New loads the cookie salt from that file.
 	MetaDir string
-	// RememberMe mirrors $conf['rememberme']. When false, cookies are bound
-	// to the current session and expire when the browser closes.
+	// RememberMe is the site-wide default for sticky logins. For HTTP logins
+	// the request's "r" checkbox takes precedence; this value is used only
+	// when no request is attached (see stickyForLogin).
 	RememberMe bool
 	// AuthSecurityTimeout mirrors $conf['auth_security_timeout'] (seconds).
 	// Zero means recheck the password on every cookie-based login.
@@ -104,6 +105,7 @@ type sessionInfo struct {
 	PassSHA string // sha1 of the encrypted cookie password
 	Info    UserInfo
 	Time    time.Time
+	Buid    string // auth_browseruid(): UA / accept-language / IP fingerprint
 }
 
 // Auth implements wiki.Auth.

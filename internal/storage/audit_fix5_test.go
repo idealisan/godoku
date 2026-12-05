@@ -68,8 +68,8 @@ func TestConcurrentWriteSamePage(t *testing.T) {
 		seen[fields[0]] = true
 	}
 
-	// Every archived revision keeps its own file: writes-1 attic files
-	// (the current page holds the newest revision).
+	// PHP archives the just-written content at every revision, so all writes
+	// have an attic file (the current page duplicates the newest one).
 	atticDir := filepath.Join(dir, "attic", "test")
 	entries, err := os.ReadDir(atticDir)
 	if err != nil {
@@ -81,8 +81,19 @@ func TestConcurrentWriteSamePage(t *testing.T) {
 			atticCount++
 		}
 	}
-	if atticCount != writes-1 {
-		t.Errorf("attic has %d files, want %d", atticCount, writes-1)
+	if atticCount != writes {
+		t.Errorf("attic has %d files, want %d", atticCount, writes)
+	}
+	// The newest revision must be readable from the attic, as PHP's
+	// rawWiki($id, $rev) does for the changelog's newest entry.
+	newest, err := s.readChanges(id)
+	if err != nil || len(newest) == 0 {
+		t.Fatalf("readChanges: %v", err)
+	}
+	if text, err := s.ReadRevision(ctx, id, newest[0].Date); err != nil {
+		t.Errorf("ReadRevision(newest %d): %v", newest[0].Date, err)
+	} else if !strings.HasPrefix(text, "version ") {
+		t.Errorf("newest revision = %q", text)
 	}
 
 	// Revisions are strictly monotone (newest first) and all are readable.
@@ -90,8 +101,8 @@ func TestConcurrentWriteSamePage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(revs) != writes-1 {
-		t.Fatalf("ListRevisions returned %d entries, want %d", len(revs), writes-1)
+	if len(revs) != writes {
+		t.Fatalf("ListRevisions returned %d entries, want %d", len(revs), writes)
 	}
 	for i := 1; i < len(revs); i++ {
 		if revs[i-1].Rev <= revs[i].Rev {

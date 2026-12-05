@@ -6,7 +6,7 @@ import (
 
 // jsonResponseBytes builds a JSON-RPC response with the exact key order PHP's
 // json_encode produces: id, jsonrpc, version, then result/error.
-func jsonResponseBytes(version float64, id Value, hasID, hasJSONRPC bool, jsonrpc string, hasVersion bool, versionStr string, result Value, err error) []byte {
+func jsonResponseBytes(version float64, id Value, hasID, hasJSONRPC bool, jsonrpc Value, hasVersion bool, versionValue Value, result Value, err error) []byte {
 	// An ordered map is used because phpcompat.EncodeJSON honours the
 	// "\x00order" key to preserve PHP's associative-array insertion order.
 	obj := make(map[string]any)
@@ -18,11 +18,13 @@ func jsonResponseBytes(version float64, id Value, hasID, hasJSONRPC bool, jsonrp
 	if hasID {
 		add("id", id.toInterface())
 	}
+	// PHP copies $data['jsonrpc'] and $data['version'] verbatim into the
+	// response, so a numeric version must stay numeric on the wire.
 	if hasJSONRPC {
-		add("jsonrpc", jsonrpc)
+		add("jsonrpc", jsonrpc.toInterface())
 	}
 	if hasVersion {
-		add("version", versionStr)
+		add("version", versionValue.toInterface())
 	}
 	if err != nil {
 		code := errorCode(err)

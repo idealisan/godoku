@@ -44,6 +44,8 @@ type Config struct {
 	IsAdmin bool
 	// Superuser mirrors $conf['superuser'] (comma-separated user/group rules).
 	Superuser string
+	// ACLFile is conf/acl.auth.php, used by plugin.acl.*.
+	ACLFile string
 }
 
 // DefaultConfig returns the values matching an unmodified DokuWiki install.
@@ -104,7 +106,7 @@ func (s *Server) call(ctx context.Context, name string, args []Value) (Value, er
 			Code: faultAccessDenied, Message: "The API is not enabled in the configuration",
 		}}
 	}
-	m, ok := methods[name]
+	m, ok := lookupMethod(name)
 	if !ok {
 		return Nil(), &RemoteError{Code: faultNoMethod, Message: "Method does not exist"}
 	}
@@ -206,8 +208,26 @@ func authIsMember(memberlist, user string, groups []string) bool {
 // LegacyApiCore::getMethods() in the PHP reference.
 var methods = map[string]method{}
 
+// pluginMethods holds the methods contributed by DokuWiki's bundled remote
+// plugins. PHP's Api::getMethods() merges them with the core registry; they
+// are kept separate here so the core registry stays the PHP-defined 61
+// methods that existing golden tests assert.
+var pluginMethods = map[string]method{}
+
 func register(name string, public bool, fn func(context.Context, []Value) (Value, error), params ...param) {
 	methods[name] = method{fn: fn, params: params, public: public}
+}
+
+func registerPlugin(name string, fn func(context.Context, []Value) (Value, error), params ...param) {
+	pluginMethods[name] = method{fn: fn, params: params, public: false}
+}
+
+func lookupMethod(name string) (method, bool) {
+	if m, ok := methods[name]; ok {
+		return m, true
+	}
+	m, ok := pluginMethods[name]
+	return m, ok
 }
 
 func init() {

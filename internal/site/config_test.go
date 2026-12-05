@@ -1,6 +1,7 @@
 package site
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -84,6 +85,41 @@ func TestPluginDirPath(t *testing.T) {
 	cfg.PluginDir = filepath.Join("custom", "plugins")
 	if got, want := cfg.PluginDirPath(), filepath.Join("custom", "plugins"); got != want {
 		t.Errorf("PluginDirPath() with override = %q, want %q", got, want)
+	}
+}
+
+func TestEffectiveSecuritySalt(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default()
+	cfg.DataDir = dir
+	salt := cfg.EffectiveSecuritySalt()
+	if salt == "" {
+		t.Fatal("EffectiveSecuritySalt() is empty")
+	}
+	path := filepath.Join(dir, "meta", "_htcookiesalt2")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(b)) != salt {
+		t.Errorf("stored salt = %q, want %q", strings.TrimSpace(string(b)), salt)
+	}
+	// A second config over the same data directory must reuse the salt.
+	cfg2 := Default()
+	cfg2.DataDir = dir
+	if got := cfg2.EffectiveSecuritySalt(); got != salt {
+		t.Errorf("second read = %q, want %q", got, salt)
+	}
+	// An explicit -salt still wins.
+	cfg3 := Default()
+	cfg3.DataDir = dir
+	cfg3.SecuritySalt = "explicit"
+	if got := cfg3.EffectiveSecuritySalt(); got != "explicit" {
+		t.Errorf("explicit salt = %q, want explicit", got)
+	}
+	// With no data directory there is nowhere to read from.
+	if got := (Default()).EffectiveSecuritySalt(); got != "" {
+		t.Errorf("no-data salt = %q, want empty", got)
 	}
 }
 

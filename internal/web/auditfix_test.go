@@ -95,6 +95,7 @@ func auditHandler(t *testing.T, auth wiki.Auth) *Handler {
 	}
 	h, err := NewHandler(Config{
 		Store: store, Renderer: fragmentRenderer{dir: "testdata"}, Auth: auth,
+		UseACL:  true,
 		BaseURL: "http://example.com/", SiteURL: "http://example.com/",
 		Now: func() time.Time { return time.Unix(2000, 0).UTC() },
 	})

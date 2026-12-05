@@ -10,7 +10,7 @@ func (c Config) RenderContext(pageID wiki.PageID) wiki.RenderContext {
 	rc.PageID = pageID
 	rc.BaseURL = c.BaseURL
 	rc.SiteURL = c.SiteURL
-	rc.MediaSalt = c.SecuritySalt
+	rc.MediaSalt = c.EffectiveSecuritySalt()
 	rc.Lang = c.Lang
 	rc.Direction = c.Direction
 	rc.TOPTocLevel = c.TOPTocLevel

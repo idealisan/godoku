@@ -33,10 +33,17 @@ func NewServer(cfg site.Config) (*Server, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	// Resolve the media/cookie salt once. auth, web and parser must all use
+	// the same value; PHP's media tokens and auth cookies share
+	// data/meta/_htcookiesalt2.
+	if salt := cfg.EffectiveSecuritySalt(); salt != "" {
+		cfg.SecuritySalt = salt
+	}
 	idCfg := storage.IDConfig{
-		UseSlash: cfg.UseSlash,
-		Deaccent: cfg.Deaccent,
-		FNEncode: cfg.FNEncode,
+		UseSlash:    cfg.UseSlash,
+		Deaccent:    cfg.Deaccent,
+		DeaccentSet: true,
+		FNEncode:    cfg.FNEncode,
 	}
 	store, err := storage.NewStoreWithConfig(cfg.DataDir, idCfg)
 	if err != nil {
@@ -53,11 +60,13 @@ func NewServer(cfg site.Config) (*Server, error) {
 			UseSlash: cfg.UseSlash,
 			Deaccent: cfg.Deaccent,
 		},
-		ACLFile:             cfg.ACLFile,
-		UsersFile:           cfg.UsersFile,
-		Passcrypt:           cfg.Passcrypt,
-		DefaultGroup:        cfg.DefaultGroup,
-		RememberMe:          true,
+		ACLFile:      cfg.ACLFile,
+		UsersFile:    cfg.UsersFile,
+		Passcrypt:    cfg.Passcrypt,
+		DefaultGroup: cfg.DefaultGroup,
+		// PHP uses $conf['rememberme'] only as a default; the login action's
+		// "r" checkbox decides stickiness per login (handled in the auth layer).
+		RememberMe:          cfg.RememberMe,
 		CookieSalt:          cfg.SecuritySalt,
 		MetaDir:             cfg.MetaDirPath(),
 		BasePath:            cfg.BaseURL,
@@ -117,6 +126,7 @@ func NewServer(cfg site.Config) (*Server, error) {
 	apiConfig.SiteURL = cfg.SiteURL
 	apiConfig.MediaSalt = cfg.SecuritySalt
 	apiConfig.Superuser = cfg.Superuser
+	apiConfig.ACLFile = cfg.ACLFile
 	apiConfig.Recent = cfg.Recent
 	apiConfig.UseHeading = cfg.UseHeading
 	// The admin gate is evaluated per request by api.isAdmin() via
@@ -136,6 +146,10 @@ func NewServer(cfg site.Config) (*Server, error) {
 	mux := http.NewServeMux()
 	mux.Handle("/lib/exe/xmlrpc.php", apiServer)
 	mux.Handle("/lib/exe/jsonrpc.php", apiServer)
+	// PHP reads PATH_INFO for simplified JSON-RPC calls, e.g.
+	// POST /lib/exe/jsonrpc.php/core.getWikiTitle. ServeMux's exact path
+	// registration does not reach those URLs, so add the subtree as well.
+	mux.Handle("/lib/exe/jsonrpc.php/", apiServer)
 	mux.Handle("/feed.php", webHandler)
 	mux.Handle("/", webHandler)
 

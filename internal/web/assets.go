@@ -17,7 +17,40 @@ import (
 // external AssetsDir is configured.
 //
 //go:embed testdata/assets/lib
+//go:embed testdata/assets/inc/lang
+//go:embed testdata/assets/data/*.png
 var bundledAssets embed.FS
+
+// dontPanicPNG is the exact 6516-byte image PHP ships at
+// /data/dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png
+const dontPanicPNG = "testdata/assets/data/dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png"
+
+// installAsset reads an inc/lang/... file from the configured installation
+// root (when present) or from the embedded copy of PHP's language tree. The
+// installer needs lang.php for the language selector and install.html for
+// the side panel, neither of which lives under lib/.
+func installAsset(root, rel string) ([]byte, error) {
+	if root != "" {
+		return os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	}
+	return bundledAssets.ReadFile("testdata/assets/" + rel)
+}
+
+// serveDontPanic serves PHP's directory-permission joke image as a real PNG.
+// Without this route the URL fell through to the clean-URL page router and
+// returned the wiki HTML instead.
+func (h *Handler) serveDontPanic(w http.ResponseWriter, r *http.Request) {
+	data, err := installAsset(h.cfg.AssetsDir, dontPanicPNG)
+	if err != nil {
+		data, err = bundledAssets.ReadFile(dontPanicPNG)
+	}
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	_, _ = w.Write(data)
+}
 
 var assetMIME = map[string]string{
 	".css":   "text/css; charset=utf-8",

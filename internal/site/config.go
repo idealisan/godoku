@@ -8,6 +8,8 @@
 package site
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"os"
@@ -57,9 +59,13 @@ type Config struct {
 	// 0 = PHP default (deaccent=1), 1 = deaccent, 2 = romanize.
 	Deaccent int
 	// SecuritySalt is $conf['securitysalt'] (used for media tokens). When
-	// empty, the auth layer reads data/meta/_htcookiesalt2 (PHP's
-	// auth_cookiesalt(false, true)); the empty default lets that file win.
+	// empty, EffectiveSecuritySalt reads data/meta/_htcookiesalt2 (PHP's
+	// auth_cookiesalt()); the empty default lets that file win.
 	SecuritySalt string
+	// RememberMe mirrors $conf['rememberme']. The login form's "r" checkbox
+	// still decides whether a particular login is sticky; this flag only
+	// supplies PHP's configuration default.
+	RememberMe bool
 	// MetaDir is the DokuWiki data/meta directory. Passing it to the auth
 	// layer makes cookie encryption byte-compatible with PHP by reading
 	// _htcookiesalt2 from the real data directory.
@@ -194,8 +200,10 @@ func Default() Config {
 		MaxSectionLevel: 3,
 		FNEncode:        "url",
 		Deaccent:        0,
-		// SecuritySalt is deliberately empty so auth reads _htcookiesalt2.
+		// SecuritySalt is deliberately empty so the secure cookie salt file
+		// is used once DataDir/MetaDir are known (see EffectiveSecuritySalt).
 		SecuritySalt: "",
+		RememberMe:   false,
 		Remote:       false,
 		RemoteUser:   "!!not set!!",
 		Superuser:    "!!not set!!",
@@ -282,6 +290,43 @@ func (c Config) MetaDirPath() string {
 		return c.MetaDir
 	}
 	return filepath.Join(c.DataDir, "meta")
+}
+
+// EffectiveSecuritySalt returns the salt DokuWiki uses for media resize
+// tokens and cookie encryption. An explicit -salt wins; otherwise the value
+// comes from <meta>/_htcookiesalt2, exactly like PHP's auth_cookiesalt().
+//
+// The file is created when absent so that auth, web and parser observe the
+// same value in a single process. This mirrors the auth layer's own loader:
+// the first caller creates the salt, every later caller reuses it.
+func (c Config) EffectiveSecuritySalt() string {
+	if strings.TrimSpace(c.SecuritySalt) != "" {
+		return c.SecuritySalt
+	}
+	dir := c.MetaDirPath()
+	if dir == "" || (c.DataDir == "" && c.MetaDir == "") {
+		// No data directory yet (e.g. site.Default() before flags are
+		// parsed): keep the empty value so callers retain their own fallback.
+		return ""
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return ""
+	}
+	path := filepath.Join(dir, "_htcookiesalt2")
+	if b, err := os.ReadFile(path); err == nil {
+		if salt := strings.TrimSpace(string(b)); salt != "" {
+			return salt
+		}
+	}
+	buf := make([]byte, 64)
+	if _, err := rand.Read(buf); err != nil {
+		return ""
+	}
+	salt := hex.EncodeToString(buf)
+	if err := os.WriteFile(path, []byte(salt), 0644); err != nil {
+		return ""
+	}
+	return salt
 }
 
 // PluginDirPath returns the configured plugin directory. When PluginDir is

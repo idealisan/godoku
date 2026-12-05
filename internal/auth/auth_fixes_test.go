@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
@@ -92,7 +93,7 @@ echo base64_encode($c->encrypt($iv . 'php-pass'));`
 	}
 	cookie := base64.StdEncoding.EncodeToString([]byte("phpuser")) + "|1|" + strings.TrimSpace(string(out))
 	r := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
-	r.AddCookie(&http.Cookie{Name: a.cookieName(), Value: cookie})
+	r.AddCookie(&http.Cookie{Name: a.cookieName(r), Value: cookie})
 	p := a.RestorePrincipalFromRequest(r)
 	if p.User != "phpuser" || p.Name != "PHP User" || p.Mail != "php@example.com" || !p.Authenticated {
 		t.Fatalf("restored principal = %+v", p)
@@ -122,14 +123,16 @@ func TestGoCookieDecryptedByPHP(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php", nil)
+	// Sticky form field: only the salt (not the session id) binds this
+	// cookie, so PHP can decrypt it with the salt file alone.
+	r := httptest.NewRequest(http.MethodPost, "/lib/exe/xmlrpc.php?r=1", nil)
 	if ok, err := a.Login(WithHTTPContext(ctx, w, r), "gouser", "go-pass"); err != nil || !ok {
 		t.Fatalf("Login = %v, %v", ok, err)
 	}
 	cookies := w.Result().Cookies()
 	var value string
 	for _, c := range cookies {
-		if c.Name == a.cookieName() {
+		if c.Name == a.cookieName(r) {
 			value = c.Value
 		}
 	}
@@ -210,7 +213,7 @@ func TestRestorePrincipalFromRequest(t *testing.T) {
 	}
 	var credential, session string
 	for _, c := range w.Result().Cookies() {
-		if c.Name == a.cookieName() {
+		if c.Name == a.cookieName(r) {
 			credential = c.Value
 		}
 		if c.Name == sessionCookieName {
@@ -222,7 +225,7 @@ func TestRestorePrincipalFromRequest(t *testing.T) {
 	}
 
 	r2 := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
-	r2.AddCookie(&http.Cookie{Name: a.cookieName(), Value: credential})
+	r2.AddCookie(&http.Cookie{Name: a.cookieName(r2), Value: credential})
 	r2.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
 	p := a.RestorePrincipalFromRequest(r2)
 	if p.User != "alice" || p.Name != "Alice" || p.Mail != "alice@example.com" || !p.Authenticated {
@@ -232,13 +235,13 @@ func TestRestorePrincipalFromRequest(t *testing.T) {
 		t.Fatalf("session id not restored on request: %q", sessionIDFromContext(r2.Context()))
 	}
 
-	// A cookie without the corresponding session is rechecked via the
-	// encrypted password and still restores the principal.
+	// The non-sticky cookie is bound to the session id, so replaying it
+	// with a different session cannot decrypt the password.
 	r3 := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
-	r3.AddCookie(&http.Cookie{Name: a.cookieName(), Value: credential})
+	r3.AddCookie(&http.Cookie{Name: a.cookieName(r3), Value: credential})
 	r3.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "different-session-id-1234567890"})
-	if p := a.RestorePrincipalFromRequest(r3); p.User != "alice" {
-		t.Fatalf("cookie-only restore = %+v", p)
+	if p := a.RestorePrincipalFromRequest(r3); p.User != "" {
+		t.Fatalf("non-sticky cookie restored under a different session: %+v", p)
 	}
 
 	// Tampered password is rejected.
@@ -246,7 +249,7 @@ func TestRestorePrincipalFromRequest(t *testing.T) {
 	parts[2] = base64.StdEncoding.EncodeToString(randomBytes(32))
 	tampered := strings.Join(parts, "|")
 	r4 := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
-	r4.AddCookie(&http.Cookie{Name: a.cookieName(), Value: tampered})
+	r4.AddCookie(&http.Cookie{Name: a.cookieName(r4), Value: tampered})
 	r4.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "another-session-id-1234567890"})
 	if p := a.RestorePrincipalFromRequest(r4); p.User != "" {
 		t.Fatalf("tampered cookie accepted: %+v", p)
@@ -342,7 +345,7 @@ func TestLoginContextHTTPWritesCookieAndPrincipal(t *testing.T) {
 	}
 	foundCookie := false
 	for _, c := range w.Result().Cookies() {
-		if c.Name == a.cookieName() && c.Value != "" {
+		if c.Name == a.cookieName(r) && c.Value != "" {
 			foundCookie = true
 		}
 	}
@@ -383,6 +386,295 @@ func TestLoginUsesDistinctSessionIDs(t *testing.T) {
 	}
 	if _, ok := a.sessions["anonymous"]; ok {
 		t.Fatal("login wrote session under anonymous key")
+	}
+}
+
+// The credential and breadcrumb cookie names both include SERVER_PORT
+// (securecookie=1 by default), so Go and PHP agree on the cookie namespace
+// when both are served on the same port (e.g. 8080).
+func TestCookieNameIncludesServerPort(t *testing.T) {
+	a := authForFixes(t, filepath.Join(t.TempDir(), "meta"), nil, "", "")
+	r := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
+	r.Host = "wiki.example.com:8080"
+	sum := md5.Sum([]byte("/8080"))
+	if want := "DW" + hex.EncodeToString(sum[:]); a.cookieName(r) != want {
+		t.Fatalf("cookie name = %q, want %q", a.cookieName(r), want)
+	}
+	r2 := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
+	r2.Host = "wiki.example.com"
+	sum = md5.Sum([]byte("/80"))
+	if want := "DW" + hex.EncodeToString(sum[:]); a.cookieName(r2) != want {
+		t.Fatalf("default-port cookie name = %q, want %q", a.cookieName(r2), want)
+	}
+}
+
+func TestStickyFromLoginForm(t *testing.T) {
+	a := authForFixes(t, filepath.Join(t.TempDir(), "meta"), nil, "", "")
+	// The per-login form value overrides the site-wide default, which may
+	// be false (site.Config.RememberMe default).
+	a.cfg.RememberMe = false
+	ctx := context.Background()
+	if err := a.CreateUser(ctx, "stickyuser", "pw", "Sticky User", "sticky@example.com", "user"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		target string
+		sticky string
+		maxAge int
+	}{
+		{"remember", "/doku.php?r=1", "1", 60 * 60 * 24 * 365},
+		{"session", "/doku.php", "0", 0},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, tc.target, nil)
+		if ok, err := a.Login(WithHTTPContext(ctx, w, r), "stickyuser", "pw"); err != nil || !ok {
+			t.Fatalf("%s: Login = %v, %v", tc.name, ok, err)
+		}
+		var credential *http.Cookie
+		for _, c := range w.Result().Cookies() {
+			if c.Name == a.cookieName(r) {
+				credential = c
+			}
+		}
+		if credential == nil {
+			t.Fatalf("%s: no credential cookie", tc.name)
+		}
+		parts := strings.Split(credential.Value, "|")
+		if len(parts) != 3 || parts[1] != tc.sticky {
+			t.Fatalf("%s: cookie = %q", tc.name, credential.Value)
+		}
+		if credential.MaxAge != tc.maxAge {
+			t.Fatalf("%s: MaxAge = %d, want %d", tc.name, credential.MaxAge, tc.maxAge)
+		}
+	}
+}
+
+// A fresh session cache entry is trusted only while UA/IP still match
+// auth_browseruid(); replaying the same cookie and sid from another browser
+// or address must fail within the 900 second window.
+func TestSessionBrowserUIDReplayFails(t *testing.T) {
+	a := authForFixes(t, filepath.Join(t.TempDir(), "meta"), nil, "", "")
+	a.cfg.AuthSecurityTimeout = 900
+	ctx := context.Background()
+	if err := a.CreateUser(ctx, "browseruser", "pw", "Browser User", "browser@example.com", "user"); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/doku.php?r=1", nil)
+	r.Header.Set("User-Agent", "BrowserA")
+	r.Header.Set("Accept-Language", "en-US")
+	r.RemoteAddr = "198.51.100.7:1234"
+	if ok, err := a.Login(WithHTTPContext(ctx, w, r), "browseruser", "pw"); err != nil || !ok {
+		t.Fatalf("Login = %v, %v", ok, err)
+	}
+	var credential, session string
+	for _, c := range w.Result().Cookies() {
+		switch c.Name {
+		case a.cookieName(r):
+			credential = c.Value
+		case sessionCookieName:
+			session = c.Value
+		}
+	}
+	if credential == "" || session == "" {
+		t.Fatalf("missing cookies: %q / %q", credential, session)
+	}
+	replay := func(ua, ip string) wiki.Principal {
+		req := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
+		req.Header.Set("User-Agent", ua)
+		req.Header.Set("Accept-Language", "en-US")
+		req.RemoteAddr = ip + ":1234"
+		req.AddCookie(&http.Cookie{Name: a.cookieName(req), Value: credential})
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: session})
+		return a.RestorePrincipalFromRequest(req)
+	}
+	if p := replay("BrowserA", "198.51.100.7"); p.User != "browseruser" {
+		t.Fatalf("same-browser replay = %+v", p)
+	}
+	// The mismatching request consumes the session cache entry, so use a
+	// fresh login for each negative case.
+	for _, tc := range []struct{ ua, ip string }{
+		{"BrowserB", "198.51.100.7"},
+		{"BrowserA", "10.0.0.1"},
+	} {
+		w2 := httptest.NewRecorder()
+		r2 := httptest.NewRequest(http.MethodPost, "/doku.php?r=1", nil)
+		r2.RemoteAddr = "198.51.100.7:1234"
+		if ok, err := a.Login(WithHTTPContext(ctx, w2, r2), "browseruser", "pw"); err != nil || !ok {
+			t.Fatalf("re-login = %v, %v", ok, err)
+		}
+		for _, c := range w2.Result().Cookies() {
+			switch c.Name {
+			case a.cookieName(r2):
+				credential = c.Value
+			case sessionCookieName:
+				session = c.Value
+			}
+		}
+		if p := replay(tc.ua, tc.ip); p.User != "" {
+			t.Fatalf("replay with %q/%q was accepted: %+v", tc.ua, tc.ip, p)
+		}
+	}
+}
+
+func TestFailedLoginClearsSession(t *testing.T) {
+	a := authForFixes(t, filepath.Join(t.TempDir(), "meta"), nil, "", "")
+	ctx := context.Background()
+	if err := a.CreateUser(ctx, "victim", "pw", "Victim", "victim@example.com", "user"); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/doku.php", nil)
+	c := WithHTTPContext(ctx, w, r)
+	if ok, err := a.Login(c, "victim", "pw"); err != nil || !ok {
+		t.Fatalf("Login = %v, %v", ok, err)
+	}
+	sid := a.SessionID(c)
+	if _, ok := a.sessions[sid]; !ok {
+		t.Fatal("session not stored by successful login")
+	}
+	if ok, err := a.Login(c, "victim", "wrong"); err != nil || ok {
+		t.Fatalf("bad Login = %v, %v", ok, err)
+	}
+	a.mu.RLock()
+	_, stillThere := a.sessions[sid]
+	a.mu.RUnlock()
+	if stillThere {
+		t.Fatal("failed login kept the old session cache")
+	}
+	cleared := false
+	for _, h := range w.Header().Values("Set-Cookie") {
+		if strings.HasPrefix(h, a.cookieName(r)+"=") && strings.Contains(h, "Max-Age=0") {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("failed login did not clear the credential cookie: %v", w.Header().Values("Set-Cookie"))
+	}
+}
+
+func TestModifyUserAndDeterministicRewrite(t *testing.T) {
+	a := authForFixes(t, filepath.Join(t.TempDir(), "meta"), nil, "", "")
+	ctx := context.Background()
+	for _, tc := range []struct{ user, pass, name, mail, groups string }{
+		{"zed", "pw", "Zed", "zed@example.com", "user"},
+		{"alice", "pw", "Alice", "alice@example.com", "user"},
+		{"bob", "pw", "Bob", "bob@example.com", "admin"},
+	} {
+		if err := a.CreateUser(ctx, tc.user, tc.pass, tc.name, tc.mail, tc.groups); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.ModifyUser(ctx, "alice", UserChanges{
+		Name: "Alice Renamed", Mail: "new@example.com", Pass: "newpass", Groups: []string{"admin", "user"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.Login(ctx, "alice", "newpass"); err != nil || !ok {
+		t.Fatalf("login with changed password = %v, %v", ok, err)
+	}
+	if ok, err := a.Login(ctx, "alice", "pw"); err != nil || ok {
+		t.Fatalf("login with old password = %v, %v", ok, err)
+	}
+	if err := a.ModifyUser(ctx, "alice", UserChanges{User: "carol"}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.Login(ctx, "carol", "newpass"); err != nil || !ok {
+		t.Fatalf("login after rename = %v, %v", ok, err)
+	}
+	if p, ok := a.UserInfo(ctx, "carol"); !ok || p.Name != "Alice Renamed" || p.Mail != "new@example.com" || strings.Join(p.Groups, ",") != "admin,user" {
+		t.Fatalf("modified profile = %+v, %v", p, ok)
+	}
+	if err := a.ModifyUser(ctx, "nobody", UserChanges{Name: "Nobody"}); err != ErrInvalidUser {
+		t.Fatalf("ModifyUser missing user = %v", err)
+	}
+	if err := a.ModifyUser(ctx, "carol", UserChanges{User: "bob"}); err != ErrUserExists {
+		t.Fatalf("rename to existing user = %v", err)
+	}
+
+	b, err := os.ReadFile(a.cfg.UsersFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	var users []string
+	for _, line := range lines {
+		users = append(users, strings.SplitN(line, ":", 2)[0])
+	}
+	if strings.Join(users, ",") != "bob,carol,zed" {
+		t.Fatalf("user file order = %v", users)
+	}
+
+	// Rewriting an identical record set twice must produce identical bytes.
+	first := append([]string{}, lines...)
+	if err := writeUserFile(a.cfg.UsersFile, a.records); err != nil {
+		t.Fatal(err)
+	}
+	b2, err := os.ReadFile(a.cfg.UsersFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(b2)) != strings.Join(first, "\n") {
+		t.Fatalf("rewrite changed bytes:\n%s\n---\n%s", strings.Join(first, "\n"), b2)
+	}
+}
+
+func TestModifyUserPasswordRefreshesCookie(t *testing.T) {
+	a := authForFixes(t, filepath.Join(t.TempDir(), "meta"), nil, "", "")
+	ctx := context.Background()
+	if err := a.CreateUser(ctx, "profileuser", "oldpass", "Profile User", "profile@example.com", "user"); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/doku.php?r=1", nil)
+	r.Header.Set("User-Agent", "BrowserA")
+	if ok, err := a.Login(WithHTTPContext(ctx, w, r), "profileuser", "oldpass"); err != nil || !ok {
+		t.Fatalf("Login = %v, %v", ok, err)
+	}
+	var credential string
+	for _, c := range w.Result().Cookies() {
+		if c.Name == a.cookieName(r) {
+			credential = c.Value
+		}
+	}
+	if credential == "" {
+		t.Fatal("no login cookie")
+	}
+	r2 := httptest.NewRequest(http.MethodPost, "/doku.php", nil)
+	r2.Header.Set("User-Agent", "BrowserA")
+	r2.AddCookie(&http.Cookie{Name: a.cookieName(r2), Value: credential})
+	for _, c := range w.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			r2.AddCookie(&http.Cookie{Name: sessionCookieName, Value: c.Value})
+		}
+	}
+	w2 := httptest.NewRecorder()
+	if err := a.ModifyUserHTTP(ctx, w2, r2, "profileuser", UserChanges{Pass: "freshpass"}); err != nil {
+		t.Fatal(err)
+	}
+	var updated string
+	for _, c := range w2.Result().Cookies() {
+		if c.Name == a.cookieName(r2) {
+			updated = c.Value
+		}
+	}
+	if updated == "" {
+		t.Fatal("password change did not refresh the cookie")
+	}
+	if _, sticky, encrypted := parseAuthCookie(updated); !sticky || string(authDecrypt(encrypted, a.cookieSecret(true, ""))) != "freshpass" {
+		t.Fatalf("refreshed cookie = %q", updated)
+	}
+	verify := httptest.NewRequest(http.MethodGet, "/doku.php", nil)
+	verify.Header.Set("User-Agent", "BrowserA")
+	verify.AddCookie(&http.Cookie{Name: a.cookieName(verify), Value: updated})
+	for _, c := range w.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			verify.AddCookie(&http.Cookie{Name: sessionCookieName, Value: c.Value})
+		}
+	}
+	if p := a.RestorePrincipalFromRequest(verify); p.User != "profileuser" || !p.Authenticated {
+		t.Fatalf("restored after password change = %+v", p)
 	}
 }
 

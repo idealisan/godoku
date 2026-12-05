@@ -146,8 +146,12 @@ func (p *Parser) Render(ctx context.Context, rc wiki.RenderContext, text string)
 	// from the collected metadata (and prepended to Body exactly once).
 	body, info := renderWithConfig(cfg, text, rc, false)
 
+	toc := ""
+	if info.TOCEnabled {
+		toc = buildTOC(info.TOC, rc)
+	}
 	page := wiki.RenderedPage{
-		TOC:                buildTOC(info.TOC, rc),
+		TOC:                toc,
 		SectionEditButtons: map[string]string{},
 	}
 	for _, se := range info.SectionEdits {

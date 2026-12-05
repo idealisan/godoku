@@ -68,8 +68,10 @@ func writeRPCResponse(w http.ResponseWriter, r *http.Request, status int, conten
 	_, _ = w.Write(body)
 }
 
+// PHP's IXR\Server\Server::output() uses date('r'), which produces an RFC 2822
+// date with a numeric zone ("+0000") rather than Go's "GMT" spelling.
 func currentHTTPTime() string {
-	return timeNow().UTC().Format(http.TimeFormat)
+	return timeNow().UTC().Format("Mon, 02 Jan 2006 15:04:05 -0700")
 }
 
 // serveXMLRPC implements /lib/exe/xmlrpc.php. The PHP endpoint always returns
@@ -92,6 +94,14 @@ func (s *Server) serveXMLRPC(w http.ResponseWriter, r *http.Request) {
 	ct = strings.ToLower(ct)
 	if ct != "text/xml" && ct != "application/xml" {
 		body := []byte(xmlFaultResponse(faultBadRequest, "XML-RPC server only accepts XML requests"))
+		writeRPCResponse(w, r, http.StatusOK, "text/xml", body)
+		return
+	}
+	// IXR\Server\Server::serve() rejects non-POST requests after the
+	// content-type check. The entry script turns the ServerException into a
+	// fault with code 1 (0 is reserved for success).
+	if r.Method != http.MethodPost {
+		body := []byte(xmlFaultResponse(1, "XML-RPC server accepts POST requests only."))
 		writeRPCResponse(w, r, http.StatusOK, "text/xml", body)
 		return
 	}
@@ -192,9 +202,9 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	var id Value
 	hasID := false
 	hasJSONRPC := false
-	jsonrpc := ""
+	var jsonrpc Value
 	hasVersion := false
-	versionStr := ""
+	var versionValue Value
 	// PHP uses isset(): null values are treated as absent.
 	if hasMethod && methodValueIsSet(methodName) {
 		method = methodName.phpString()
@@ -204,14 +214,14 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 			hasID = true
 		}
 		if v, ok := data.Get("jsonrpc"); ok && v.kind != kindNil {
-			jsonrpc = v.phpString()
+			jsonrpc = v
 			hasJSONRPC = true
-			version = parseFloat(jsonrpc)
+			version = parseFloat(v.phpString())
 		}
 		if v, ok := data.Get("version"); ok && v.kind != kindNil {
-			versionStr = v.phpString()
+			versionValue = v
 			hasVersion = true
-			version = parseFloat(versionStr)
+			version = parseFloat(v.phpString())
 		}
 		if v, ok := data.Get("params"); ok && v.kind != kindNil {
 			switch v.kind {
@@ -227,16 +237,11 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	} else {
 		method = strings.TrimPrefix(r.URL.Path, "/lib/exe/jsonrpc.php")
 		method = strings.Trim(method, "/")
-		if v, ok := data.Get("params"); ok && v.kind != kindNil {
-			switch v.kind {
-			case kindArray:
-				params = v.list
-			case kindStruct:
-				params = []Value{v}
-				namedParams = true
-			default:
-				params = []Value{v}
-			}
+		// PHP's simplified form passes the entire decoded request body as
+		// the argument list: a JSON array is positional, a JSON object is
+		// a named argument set. It never unwraps a "params" member here.
+		if data.kind == kindArray {
+			params = data.list
 		} else {
 			params = []Value{data}
 			namedParams = data.kind == kindStruct
@@ -250,7 +255,7 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	// positional argument list. Track the shape here rather than guessing from
 	// the decoded values.
 	if len(params) == 1 && params[0].kind == kindStruct && namedParams {
-		if m, ok := methods[method]; ok && len(m.params) > 0 {
+		if m, ok := lookupMethod(method); ok && len(m.params) > 0 {
 			positional, err := namedArgsToPositional(m.params, params[0])
 			if err != nil {
 				namedErr = err
@@ -284,7 +289,7 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 		fail(status, errorCode(callErr), callErr.Error())
 		return
 	}
-	body = jsonResponseBytes(version, id, hasID, hasJSONRPC, jsonrpc, hasVersion, versionStr, result, nil)
+	body = jsonResponseBytes(version, id, hasID, hasJSONRPC, jsonrpc, hasVersion, versionValue, result, nil)
 	writeRPCResponse(w, r, http.StatusOK, "application/json", body)
 }
 

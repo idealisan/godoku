@@ -1,0 +1,208 @@
+package web
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/idealisan/godoku/internal/wiki"
+)
+
+type dataDirStore struct {
+	wiki.Store
+	dir string
+}
+
+func (s dataDirStore) DataDir() string { return s.dir }
+
+func installTestHandler(t *testing.T, now time.Time) (*Handler, string) {
+	t.Helper()
+	root := t.TempDir()
+	abs, err := filepath.Abs("testdata/assets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(abs, "inc"), filepath.Join(root, "inc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "conf"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"", "pages", "attic", "media", "media_attic", "media_meta", "meta", "cache", "locks", "index", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(root, "data", sub), 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	png := "dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png"
+	if err := os.Symlink(filepath.Join(abs, "data", png), filepath.Join(root, "data", png)); err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewHandler(Config{
+		Store:     dataDirStore{Store: &fakeStore{}, dir: filepath.Join(root, "data")},
+		Renderer:  fragmentRenderer{dir: "testdata"},
+		AssetsDir: root,
+		ConfDir:   filepath.Join(root, "conf"),
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h, root
+}
+
+func installRequest(h *Handler, method, target string, form url.Values) *httptest.ResponseRecorder {
+	var body *strings.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	} else {
+		body = strings.NewReader("")
+	}
+	req := httptest.NewRequest(method, target, body)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func compareGolden(t *testing.T, name string, got []byte) {
+	t.Helper()
+	want, err := os.ReadFile(filepath.Join("testdata", "install", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) == string(want) {
+		return
+	}
+	// Report the first differing line to keep failures readable.
+	g, w := strings.Split(string(got), "\n"), strings.Split(string(want), "\n")
+	for i := 0; i < len(g) || i < len(w); i++ {
+		var gl, wl string
+		if i < len(g) {
+			gl = g[i]
+		}
+		if i < len(w) {
+			wl = w[i]
+		}
+		if gl != wl {
+			t.Fatalf("%s: first difference at line %d:\n got: %q\nwant: %q\ngot %d bytes, want %d", name, i+1, gl, wl, len(got), len(want))
+		}
+	}
+	t.Fatalf("%s: bodies differ with identical lines (got %d bytes, want %d)", name, len(got), len(want))
+}
+
+func TestInstallGetGolden(t *testing.T) {
+	h, _ := installTestHandler(t, time.Unix(0, 0).UTC())
+	rec := installRequest(h, http.MethodGet, "/install.php", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	compareGolden(t, "get.en.html", rec.Body.Bytes())
+}
+
+func TestInstallGetChineseGolden(t *testing.T) {
+	h, _ := installTestHandler(t, time.Unix(0, 0).UTC())
+	rec := installRequest(h, http.MethodGet, "/install.php?l=zh", nil)
+	compareGolden(t, "get.zh.html", rec.Body.Bytes())
+}
+
+func TestInstallPathInfo(t *testing.T) {
+	h, _ := installTestHandler(t, time.Unix(0, 0).UTC())
+	rec := installRequest(h, http.MethodGet, "/install.php/foo", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "DokuWiki Installer") {
+		t.Fatalf("PATH_INFO status=%d body=%.80q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestInstallValidationGolden(t *testing.T) {
+	h, _ := installTestHandler(t, time.Unix(0, 0).UTC())
+	form := url.Values{
+		"submit": {"Save"}, "l": {"en"}, "d[acl]": {"1"}, "d[title]": {""},
+		"d[superuser]": {"Bad Name"}, "d[fullname]": {"Joe:Doe"},
+		"d[email]": {"bogus"}, "d[password]": {"a"}, "d[confirm]": {"b"},
+		"d[policy]": {"2"},
+	}
+	rec := installRequest(h, http.MethodPost, "/install.php", form)
+	compareGolden(t, "bad.en.html", rec.Body.Bytes())
+}
+
+func TestInstallSuccessWritesFiles(t *testing.T) {
+	now := time.Date(2026, 12, 5, 13, 24, 49, 0, time.UTC)
+	h, root := installTestHandler(t, now)
+	form := url.Values{
+		"submit": {"Save"}, "l": {"en"}, "d[acl]": {"1"}, "d[title]": {"My Wiki"},
+		"d[superuser]": {"Admin"}, "d[fullname]": {"Joe Bloggs"},
+		"d[email]": {"joe@example.com"}, "d[password]": {"secret123"},
+		"d[confirm]": {"secret123"}, "d[policy]": {"1"}, "d[allowreg]": {"1"},
+		"d[license]": {"cc-by"}, "d[pop]": {"1"},
+	}
+	rec := installRequest(h, http.MethodPost, "/install.php", form)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "finished successfully") {
+		t.Fatalf("unexpected response: status=%d body=%.200q", rec.Code, rec.Body.String())
+	}
+	local, err := os.ReadFile(filepath.Join(root, "conf", "local.php"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLocal := "<?php\n/**\n * Dokuwiki's Main Configuration File - Local Settings\n" +
+		" * Auto-generated by install script\n * Date: Sat, 05 Dec 2026 13:24:49 +0000\n */\n\n" +
+		"$conf['title'] = 'My Wiki';\n$conf['lang'] = 'en';\n$conf['license'] = 'cc-by';\n" +
+		"$conf['useacl'] = 1;\n$conf['superuser'] = '@admin';\n"
+	if string(local) != wantLocal {
+		t.Fatalf("local.php =\n%s\nwant\n%s", local, wantLocal)
+	}
+	users, err := os.ReadFile(filepath.Join(root, "conf", "users.auth.php"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hashRe := regexp.MustCompile(`^admin:\$2y\$12\$[./A-Za-z0-9]{53}:Joe Bloggs:joe@example\.com:admin,user$`)
+	lines := strings.Split(strings.TrimSuffix(string(users), "\n"), "\n")
+	if !hashRe.MatchString(lines[len(lines)-1]) {
+		t.Fatalf("users.auth.php last line = %q", lines[len(lines)-1])
+	}
+	acl, err := os.ReadFile(filepath.Join(root, "conf", "acl.auth.php"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(acl), "*               @ALL          1\n*               @user         8\n") {
+		t.Fatalf("acl.auth.php = %q", acl)
+	}
+	plugins, err := os.ReadFile(filepath.Join(root, "conf", "plugins.local.php"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(plugins), "$plugins['authpgsql'] = 0;") {
+		t.Fatalf("plugins.local.php = %q", plugins)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data", "cache", "autosubmit.txt")); err != nil {
+		t.Fatalf("autosubmit.txt missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "data", "meta", "_htcookiesalt2")); !os.IsNotExist(err) {
+		t.Fatalf("_htcookiesalt2 must not be written: %v", err)
+	}
+	// A second request now sees the non-empty config files.
+	rec = installRequest(h, http.MethodGet, "/install.php", nil)
+	compareGolden(t, "exists.en.html", rec.Body.Bytes())
+}
+
+func TestInstallDontPanicPNG(t *testing.T) {
+	h, _ := installTestHandler(t, time.Unix(0, 0).UTC())
+	rec := installRequest(h, http.MethodGet, "/data/dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png", nil)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("status=%d type=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	want, err := os.ReadFile("testdata/assets/data/dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Body.Bytes()) != len(want) || !strings.HasPrefix(rec.Body.String(), "\x89PNG") {
+		t.Fatalf("PNG body length=%d want=%d", rec.Body.Len(), len(want))
+	}
+}

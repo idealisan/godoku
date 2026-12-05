@@ -136,10 +136,10 @@ func TestRevisionMonotonicAndIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// PHP's getRevisions() skips the current revision, so three writes yield
-	// two archived revisions.
-	if len(revs) != 2 {
-		t.Fatalf("ListRevisions count = %d, want 2", len(revs))
+	// PHP archives the just-written content at every revision, so three
+	// writes yield three readable revisions (including the current one).
+	if len(revs) != 3 {
+		t.Fatalf("ListRevisions count = %d, want 3", len(revs))
 	}
 	// PHP getRevisions() returns newest-first; the API layer consumes this
 	// order directly, so lock it down here (D#4).

@@ -160,7 +160,7 @@ func (h *Handler) saveAction(w http.ResponseWriter, r *http.Request, id, oldText
 		need = 4 // AUTH_CREATE for a new page
 	}
 	if h.cfg.Auth != nil && h.cfg.Auth.CheckAccess(ctx, wiki.PageID(id), p) < need {
-		h.denied(w, r, id, "Sorry, you don't have permission to access this page.")
+		h.denied(w, r, id, "Sorry, you don't have enough rights to continue.")
 		return
 	}
 	check := r.Form.Get("changecheck")
@@ -226,7 +226,9 @@ func (h *Handler) renderHistoryAction(w http.ResponseWriter, r *http.Request, ac
 	var b strings.Builder
 	switch act {
 	case "revisions":
-		b.WriteString("<h1>Old revisions</h1>\n")
+		// PHP's PageRevisions prints p_locale_xhtml('revisions'), not a
+		// hand-written heading.
+		b.WriteString(h.renderLocale(ctx, "revisions"))
 		if found {
 			b.WriteString(`<form id="dw__revisions" method="get" action="` + h.wl(id, "revisions", "&amp;") + `" class="changes doku_form" accept-charset="utf-8"><ul>`)
 			revs, _ := h.cfg.Store.ListRevisions(ctx, wiki.PageID(id))
@@ -291,10 +293,18 @@ func (h *Handler) diffActionBody(ctx context.Context, r *http.Request, id, curre
 	// PHP Ui\Diff::handle() with no rev parameters: compare the previous
 	// revision with the current one. With only one revision rev1 is false (0).
 	rev1, rev2 := int64(0), currentRev
+	// Ui\Diff::handle() with no rev parameters uses
+	// getRelativeRevision(current, -1): the changelog entry immediately
+	// before the current one.
+	if len(revs) >= 2 {
+		rev1 = revs[1].Date
+	}
 	if raw := q.Get("rev"); raw != "" {
 		n := parseIntDefault(raw, 0)
 		if n > 0 && currentRev > n {
 			rev1, rev2 = n, currentRev
+		} else {
+			rev1 = 0
 		}
 	}
 	if raw := q.Get("rev2[0]"); raw != "" {
@@ -942,9 +952,21 @@ func nsLabel(ns string) string {
 }
 
 func (h *Handler) renderDenied(w http.ResponseWriter, r *http.Request, id string) {
-	h.renderWithBody(w, r, id, "denied", msgArea("error", "Sorry, you don't have permission to access this page."))
+	h.renderWithBody(w, r, id, "denied", msgArea("error", "Sorry, you don't have enough rights to continue."))
 }
 
 func (h *Handler) renderUnknownAction(w http.ResponseWriter, r *http.Request, id, act string) {
-	h.renderWithBody(w, r, id, "show", msgArea("error", "Action unknown: "+act))
+	// ActionRouter's NoActionException still renders the normal page
+	// skeleton (breadcrumbs, page body, sidebar) with the error above it.
+	ctx := r.Context()
+	text, _, found, _ := h.readPage(ctx, id, 0)
+	body := missingPageBody(id)
+	if found {
+		if page, err := h.cfg.Renderer.Render(ctx, h.renderContext(id), text); err == nil {
+			body = page.Body
+		}
+	}
+	h.renderWithBody(w, r, id, "show",
+		msgArea("error", "Action unknown: "+act)+body,
+		withCrumbs(h.breadcrumbs(r, id, found, id)))
 }

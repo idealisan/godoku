@@ -379,10 +379,11 @@ func TestWritePageChangelogGolden(t *testing.T) {
 		t.Errorf("full meta bytes differ\n got: %s\nwant: %s", gotMeta, wantMeta)
 	}
 
-	// Index marker.
+	// No indexer marker: Go never writes data/index, so claiming the page is
+	// indexed would make PHP's Indexer::needsIndexing() skip it forever.
 	indexed, _ := s.metaPath(wiki.PageID("test:golden"), ".indexed")
-	if got := string(mustRead(t, indexed)); got != "9" {
-		t.Errorf("indexed = %q, want 9", got)
+	if _, err := os.Stat(indexed); !os.IsNotExist(err) {
+		t.Errorf("unexpected .indexed marker: %v", err)
 	}
 
 	// Revision history is readable back.
@@ -390,7 +391,7 @@ func TestWritePageChangelogGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(revs) != 1 || revs[0].Rev != 1796401695 {
+	if len(revs) != 2 || revs[0].Rev != 1796401706 || revs[1].Rev != 1796401695 {
 		t.Errorf("revisions = %+v", revs)
 	}
 	old, err := s.ReadRevision(ctx, wiki.PageID("test:golden"), 1796401695)

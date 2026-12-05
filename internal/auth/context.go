@@ -3,8 +3,10 @@ package auth
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -117,6 +119,41 @@ func sessionIDFromRequest(a *Auth, r *http.Request) string {
 	return a.SessionID(r.Context())
 }
 
+// browserUID mirrors auth_browseruid() in inc/auth.php: sha256 of the user
+// agent, accept-language header and the first half of the packed client IP.
+// Using only half the address keeps clients behind proxy farms (AOL-style)
+// from being logged out when their outgoing IP changes.
+func browserUID(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	ip := clientIPFromRequest(r)
+	if net.ParseIP(ip) == nil {
+		ip = "0.0.0.0"
+	}
+	packed := net.ParseIP(ip).To4()
+	if packed == nil {
+		packed = net.ParseIP(ip).To16()
+	}
+	var half []byte
+	if packed != nil {
+		half = packed[:len(packed)/2]
+	}
+	uid := r.Header.Get("User-Agent") + "\n" + r.Header.Get("Accept-Language") + "\n" + string(half)
+	sum := sha256.Sum256([]byte(uid))
+	return hex.EncodeToString(sum[:])
+}
+
+func clientIPFromRequest(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 // PrincipalFromRequest extracts the login name from the REMOTE_USER header
 // (the same convention used by DokuWiki's CGI/FastCGI setup) and builds a
 // Principal with groups from the user database when available.
@@ -163,7 +200,7 @@ func (a *Auth) RestorePrincipalFromRequest(r *http.Request) wiki.Principal {
 		return p
 	}
 
-	cookie, err := r.Cookie(a.cookieName())
+	cookie, err := r.Cookie(a.cookieName(r))
 	if err != nil || cookie.Value == "" {
 		return wiki.Principal{}
 	}
@@ -184,7 +221,17 @@ func (a *Auth) RestorePrincipalFromRequest(r *http.Request) wiki.Principal {
 	if hasSession && session.User == user && a.AuthSecurityTimeoutOK(session) {
 		sum := sha1.Sum(encrypted)
 		if session.PassSHA == hex.EncodeToString(sum[:]) {
-			return a.principalFor(user, session.Info, sticky)
+			// PHP requires auth_browseruid() to match before trusting its
+			// session cache (inc/auth.php:344). A replayed cookie/session
+			// from a different UA or IP within the security window is
+			// therefore rejected instead of restoring the principal.
+			if session.Buid == browserUID(r) {
+				return a.principalFor(user, session.Info, sticky)
+			}
+			a.mu.Lock()
+			delete(a.sessions, sid)
+			a.mu.Unlock()
+			return wiki.Principal{}
 		}
 	}
 

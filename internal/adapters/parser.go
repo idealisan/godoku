@@ -7,6 +7,7 @@ import (
 	"html"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/idealisan/godoku/internal/parser"
 	"github.com/idealisan/godoku/internal/phpcompat"
@@ -30,16 +31,15 @@ type ParserRenderer struct {
 
 	TOCLabel string
 	WithTOC  bool
-
-	// SectionRevision is the page mtime used in section edit forms. The web
-	// handler sets it per request; zero means PHP's rev="0".
-	SectionRevision int64
 }
 
 var _ wiki.Renderer = (*ParserRenderer)(nil)
 
-// SetSectionRevision sets the revision used in section-edit buttons.
-func (r *ParserRenderer) SetSectionRevision(rev int64) { r.SectionRevision = rev }
+// SetSectionRevision is retained for callers that still probe for the
+// setter. The revision used in section-edit buttons is derived from the store
+// inside Render instead, so concurrent requests cannot overwrite each
+// other's value through shared mutable renderer state.
+func (r *ParserRenderer) SetSectionRevision(int64) {}
 
 // Render implements wiki.Renderer.
 func (r *ParserRenderer) Render(ctx context.Context, rc wiki.RenderContext, text string) (wiki.RenderedPage, error) {
@@ -109,7 +109,23 @@ func (r *ParserRenderer) Render(ctx context.Context, rc wiki.RenderContext, text
 		// "wikipage start" marker and the TOC wrapper.
 		page.Body = "\n                    " + page.Body
 	}
-	page.Body = r.expandSectionEdits(page.Body, filled)
+	// PHP's section-edit rev is $INFO['lastmod'], i.e. the current page's
+	// mtime. Resolve it from the store for this request instead of keeping a
+	// shared field that concurrent renders would overwrite.
+	sectionRev := int64(0)
+	if r.Store != nil && filled.PageID != "" {
+		if info, err := r.Store.PageInfo(ctx, filled.PageID); err == nil && info.Exists {
+			sectionRev = info.ModTime
+			if sectionRev == 0 {
+				now := r.Site.Now
+				if now == nil {
+					now = time.Now
+				}
+				sectionRev = now().Unix()
+			}
+		}
+	}
+	page.Body = r.expandSectionEdits(page.Body, filled, sectionRev)
 	return page, nil
 }
 
@@ -145,7 +161,7 @@ type sectionEdit struct {
 
 // expandSectionEdits replaces <!-- EDIT{...} --> comments with the PHP
 // section-edit button markup.
-func (r *ParserRenderer) expandSectionEdits(body string, rc wiki.RenderContext) string {
+func (r *ParserRenderer) expandSectionEdits(body string, rc wiki.RenderContext, rev int64) string {
 	const prefix = "<!-- EDIT"
 	const suffix = " -->"
 	for {
@@ -163,12 +179,12 @@ func (r *ParserRenderer) expandSectionEdits(body string, rc wiki.RenderContext) 
 		if err := json.Unmarshal([]byte(payload), &edit); err != nil {
 			break
 		}
-		body = body[:start] + r.sectionEditButton(edit, rc) + body[end:]
+		body = body[:start] + r.sectionEditButton(edit, rc, rev) + body[end:]
 	}
 	return body
 }
 
-func (r *ParserRenderer) sectionEditButton(edit sectionEdit, rc wiki.RenderContext) string {
+func (r *ParserRenderer) sectionEditButton(edit sectionEdit, rc wiki.RenderContext, rev int64) string {
 	// PHP html_secedit_get_button() suppresses buttons with an empty name
 	// (e.g. table pseudo-sections) while still emitting the EDIT comment.
 	if edit.Name == "" || edit.Hid == "" {
@@ -188,7 +204,7 @@ func (r *ParserRenderer) sectionEditButton(edit sectionEdit, rc wiki.RenderConte
 	b.WriteString(`"><form class="button btn_secedit" method="post" action="`)
 	b.WriteString(phpcompat.Hsc(base + "doku.php"))
 	b.WriteString(`"><div class="no"><input type="hidden" name="do" value="edit" /><input type="hidden" name="rev" value="`)
-	b.WriteString(strconv.FormatInt(r.SectionRevision, 10))
+	b.WriteString(strconv.FormatInt(rev, 10))
 	b.WriteString(`" /><input type="hidden" name="summary" value="[`)
 	b.WriteString(phpcompat.Hsc(edit.Name))
 	b.WriteString(`] " /><input type="hidden" name="target" value="section" /><input type="hidden" name="hid" value="`)

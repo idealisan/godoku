@@ -17,8 +17,6 @@ var (
 	reFileClose = regexp.MustCompile(`</file>`)
 	reListItem  = regexp.MustCompile(`^( {2,}|\t+)([\-\*])(.*)$`)
 	reTableRow  = regexp.MustCompile(`^[\^|]`)
-	// info/syntax.php registers the special pattern ~~INFO:\w+~~.
-	reInfoMacro = regexp.MustCompile(`~~INFO:(\w+)~~`)
 )
 
 // Parser renders DokuWiki markup to XHTML.
@@ -285,6 +283,12 @@ func dispatchOne(r *xhtmlRenderer, c instruction) {
 		r.rss(c.stringArg(0), rssArg(c.argAny(1)))
 	case "info":
 		r.infoPlugin(c.stringArg(0))
+	case "notoc":
+		// PHP Notoc::handle() only flips $renderer->info['toc'].
+		r.info.TOCEnabled = false
+	case "nocache":
+		// PHP Nocache::handle() only flips $renderer->info['cache'].
+		r.info.CacheEnabled = false
 	case "rawhtml":
 		r.doc.WriteString(c.stringArg(0))
 	case "eol", "document_start", "document_end":
@@ -411,24 +415,10 @@ func (p *Parser) parseBlocks(src string, ip *inlineParser) []instruction {
 			continue
 		}
 
-		// RSS feeds: fetch and render live, matching PHP's Rss parser mode.
-		if strings.Contains(text, "{{rss>") && !strings.HasPrefix(text, " ") && !strings.HasPrefix(text, "\t") {
-			if m := reRSSLine.FindString(text); m != "" {
-				link, params := parseRSSParams(strings.TrimSuffix(strings.TrimPrefix(m, "{{rss>"), "}}"))
-				out = append(out, call("rss", ln.pos, link, params))
-				out = append(out, call("eol", ln.end))
-				i++
-				continue
-			}
-		}
-		// ~~INFO:…~~ is a substitution plugin (info/syntax.php). Handle the
-		// whole family instead of emitting a hardcoded plugin-list snapshot.
-		if m := reInfoMacro.FindStringSubmatch(text); m != nil && strings.TrimSpace(text) == m[0] {
-			out = append(out, call("info", ln.pos, strings.ToLower(m[1])))
-			out = append(out, call("eol", ln.end))
-			i++
-			continue
-		}
+		// RSS feeds and ~~INFO:…~~ are special patterns connected to every
+		// mode in PHP (ParserMode/Rss.php, info/syntax.php). They are matched
+		// by the inline parser so text on either side is preserved; the
+		// block processor still puts that text in its own paragraphs.
 
 		// Tables.
 		if reTableRow.MatchString(text) {

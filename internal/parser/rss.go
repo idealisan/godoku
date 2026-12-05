@@ -114,7 +114,9 @@ func rssFailedLabel(lang string) string {
 func (r *xhtmlRenderer) rss(url string, p rssParams) {
 	r.doc.WriteString(`<ul class="rss">`)
 	items, err := r.fetchFeed(url)
-	if err != nil || len(items) == 0 {
+	// PHP only shows the error branch when $feed->init() failed. A feed
+	// that parses successfully but has zero items renders an empty <ul>.
+	if err != nil {
 		// PHP's error branch: <em>$lang['rssfailed']</em> + externallink.
 		r.doc.WriteString(`<li><div class="li"><em>` + hsc(rssFailedLabel(r.cfg.Lang)) + `</em>`)
 		r.doc.WriteString(r.externalLink(url, nil))

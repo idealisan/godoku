@@ -180,7 +180,7 @@ func setMetaFields(v PHPValue, m MetaData) PHPValue {
 	if m.Summary != "" || m.Revision != 0 {
 		last := v.Get("last_change")
 		if last.Type != 'a' {
-			last = lastChangeValue(ChangesEntry{User: m.User, Summary: m.Summary})
+			last = lastChangeValue(ChangesEntry{User: m.User, Summary: m.Summary}, false)
 		}
 		if m.Revision != 0 {
 			last = phpArraySet(last, phpString("date"), phpInt(m.Revision))

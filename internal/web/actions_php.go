@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -96,12 +94,10 @@ func requestWithoutQuery(r *http.Request, drop ...string) *http.Request {
 // renderLocale renders a DokuWiki locale text file the same way PHP's
 // p_locale_xhtml() does: through the normal xhtml renderer.
 func (h *Handler) renderLocale(ctx context.Context, name string) string {
-	dir := h.cfg.AssetsDir
-	if dir == "" {
-		return ""
+	data, err := installAsset(h.cfg.AssetsDir, "inc/lang/"+h.cfg.Lang+"/"+name+".txt")
+	if err != nil && h.cfg.Lang != "en" {
+		data, err = installAsset(h.cfg.AssetsDir, "inc/lang/en/"+name+".txt")
 	}
-	path := filepath.Join(dir, "inc", "lang", h.cfg.Lang, name+".txt")
-	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}

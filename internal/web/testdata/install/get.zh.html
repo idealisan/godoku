@@ -1,0 +1,158 @@
+    <!DOCTYPE html>
+    <html lang="zh" dir="ltr">
+    <head>
+        <meta charset="utf-8"/>
+        <title>DokuWiki 安装工具</title>
+        <style>
+            body {
+                width: 90%;
+                margin: 0 auto;
+                font: 84% Verdana, Helvetica, Arial, sans-serif;
+            }
+
+            img {
+                border: none
+            }
+
+            br.cl {
+                clear: both;
+            }
+
+            code {
+                font-size: 110%;
+                color: #800000;
+            }
+
+            fieldset {
+                border: none
+            }
+
+            label {
+                display: block;
+                margin-top: 0.5em;
+            }
+
+            select.text, input.text {
+                width: 30em;
+                margin: 0 0.5em;
+            }
+
+            a {
+                text-decoration: none
+            }
+        </style>
+        <script>
+            function acltoggle() {
+                var cb = document.getElementById('acl');
+                var fs = document.getElementById('acldep');
+                if (!cb || !fs) return;
+                if (cb.checked) {
+                    fs.style.display = '';
+                } else {
+                    fs.style.display = 'none';
+                }
+            }
+
+            window.onload = function () {
+                acltoggle();
+                var cb = document.getElementById('acl');
+                if (cb) cb.onchange = acltoggle;
+            };
+        </script>
+    </head>
+    <body style="">
+    <h1 style="float:left">
+        <img src="lib/exe/fetch.php?media=wiki:dokuwiki-128.png"
+             style="vertical-align: middle;" alt="" height="64" width="64"/>
+        DokuWiki 安装工具    </h1>
+    <div style="float:right; margin: 1em;">
+        <form action="">选择您的语言: <select name="l" onchange="submit()"><option value="af" >af</option><option value="ar" >ar</option><option value="az" >az</option><option value="be" >be</option><option value="bg" >bg</option><option value="bn" >bn</option><option value="ca" >ca</option><option value="ca-valencia" >ca-valencia</option><option value="ckb" >ckb</option><option value="cs" >cs</option><option value="cy" >cy</option><option value="da" >da</option><option value="de" >de</option><option value="de-informal" >de-informal</option><option value="el" >el</option><option value="en" >en</option><option value="eo" >eo</option><option value="es" >es</option><option value="et" >et</option><option value="eu" >eu</option><option value="fa" >fa</option><option value="fi" >fi</option><option value="fo" >fo</option><option value="fr" >fr</option><option value="gl" >gl</option><option value="he" >he</option><option value="hi" >hi</option><option value="hr" >hr</option><option value="hu" >hu</option><option value="hu-formal" >hu-formal</option><option value="hy" >hy</option><option value="ia" >ia</option><option value="id" >id</option><option value="id-ni" >id-ni</option><option value="is" >is</option><option value="it" >it</option><option value="ja" >ja</option><option value="ka" >ka</option><option value="kk" >kk</option><option value="km" >km</option><option value="ko" >ko</option><option value="ku" >ku</option><option value="la" >la</option><option value="lb" >lb</option><option value="lt" >lt</option><option value="lv" >lv</option><option value="mg" >mg</option><option value="mk" >mk</option><option value="mr" >mr</option><option value="ms" >ms</option><option value="nan" >nan</option><option value="ne" >ne</option><option value="nl" >nl</option><option value="no" >no</option><option value="oc" >oc</option><option value="pl" >pl</option><option value="pt" >pt</option><option value="pt-br" >pt-br</option><option value="ro" >ro</option><option value="ru" >ru</option><option value="si" >si</option><option value="sk" >sk</option><option value="sl" >sl</option><option value="sq" >sq</option><option value="sr" >sr</option><option value="sv" >sv</option><option value="ta" >ta</option><option value="th" >th</option><option value="tr" >tr</option><option value="uk" >uk</option><option value="uz" >uz</option><option value="vi" >vi</option><option value="zh" selected="selected">zh</option><option value="zh-tw" >zh-tw</option></select> <button type="submit">更新</button></form>    </div>
+    <br class="cl"/>
+
+    <div style="float: right; width: 34%;">
+        <p>本页面旨在帮助您完成第一次安装和配置 <a href="http://dokuwiki.org">Dokuwiki</a>。关于安装工具的更多信息请参阅其 <a href="http://dokuwiki.org/installer">官方文档页面</a>。</p>
+
+<p>DokuWiki 使用普通的文件保存维基页面和其他与这些页面挂钩的信息（例如：图像，搜索索引，修订记录等）。为了能正常运行，DokuWiki <strong>必须</strong> 拥有针对那些路径和文件的写权限。本安装工具不能用于设置这些权限。对权限的操作通常通过命令行或使用您的网络服务提供商的 FTP 或控制面板（例如 cPanel）进行操作。</p>
+
+<p>本安装工具将设置您的 DokuWiki 配置 <abbr title="访问控制列表">ACL</abbr>，它能让管理员登录并使用“管理”功能来安装插件，管理用户，管理访问权限和其他配置设置。它并不是 DokuWiki 正常运行所必须的，但安装之后它将更方便您的管理。</p>
+
+<p>有经验的用户或有特殊需求的用户请参阅更详细的 <a href="http://dokuwiki.org/zh:install">安装指南</a> 和 <a href="http://dokuwiki.org/zh:config">配置设置</a>。</p>
+        <a style="
+                background: transparent
+                url(data/dont-panic-if-you-see-this-in-your-logs-it-means-your-directory-permissions-are-correct.png)
+                left top no-repeat;
+                display: block; width:380px; height:73px; border:none; clear:both;"
+           target="_blank"
+           href="https://www.dokuwiki.org/security#web_access_security"></a>
+    </div>
+
+    <div style="float: left; width: 58%;">
+            <form action="" method="post">
+        <input type="hidden" name="l" value="zh"/>
+        <fieldset>
+            <label for="title">维基名称                <input type="text" name="d[title]" id="title" value="" style="width: 20em;"/>
+            </label>
+
+            <fieldset style="margin-top: 1em;">
+                <label for="acl">
+                    <input type="checkbox" name="d[acl]"
+                           id="acl"  checked="checked" />
+                    启用 ACL（推荐）</label>
+
+                <fieldset id="acldep">
+                    <label for="superuser">超级用户</label>
+                    <input class="text" type="text" name="d[superuser]" id="superuser"
+                           value=""/>
+
+                    <label for="fullname">全名</label>
+                    <input class="text" type="text" name="d[fullname]" id="fullname"
+                           value=""/>
+
+                    <label for="email">E-Mail</label>
+                    <input class="text" type="text" name="d[email]" id="email" value=""/>
+
+                    <label for="password">密码</label>
+                    <input class="text" type="password" name="d[password]" id="password"/>
+
+                    <label for="confirm">请再输一次</label>
+                    <input class="text" type="password" name="d[confirm]" id="confirm"/>
+
+                    <label for="policy">初始的 ACL 政策</label>
+                    <select class="text" name="d[policy]" id="policy">
+                        <option value="0" selected="selected">开放的维基（任何人都有读、写、上传的权限）</option>
+                        <option value="1" >公共的维基（任何人都有读的权限，只有注册用户才有写和上传的权限）</option>
+                        <option value="2" >关闭的维基（只有注册用户才有读、写、上传的权限）</option>
+                    </select>
+
+                    <label for="allowreg">
+                        <input type="checkbox" name="d[allowreg]" id="allowreg"  />
+                        允许用户自行注册                    </label>
+                </fieldset>
+            </fieldset>
+
+            <fieldset>
+                <p>请选择您希望的内容发布许可协议：</p>
+                <label for="lic_cc-zero"><input type="radio" name="d[license]" value="cc-zero" id="lic_cc-zero">CC0 1.0 Universal <a href="https://creativecommons.org/publicdomain/zero/1.0/deed.zh" target="_blank"><sup>[?]</sup></a></label><label for="lic_publicdomain"><input type="radio" name="d[license]" value="publicdomain" id="lic_publicdomain">Public Domain <a href="https://creativecommons.org/licenses/publicdomain/deed.zh" target="_blank"><sup>[?]</sup></a></label><label for="lic_cc-by"><input type="radio" name="d[license]" value="cc-by" id="lic_cc-by">CC Attribution 4.0 International <a href="https://creativecommons.org/licenses/by/4.0/deed.zh" target="_blank"><sup>[?]</sup></a></label><label for="lic_cc-by-sa"><input type="radio" name="d[license]" value="cc-by-sa" id="lic_cc-by-sa" checked="checked">CC Attribution-Share Alike 4.0 International <a href="https://creativecommons.org/licenses/by-sa/4.0/deed.zh" target="_blank"><sup>[?]</sup></a></label><label for="lic_gnufdl"><input type="radio" name="d[license]" value="gnufdl" id="lic_gnufdl">GNU Free Documentation License 1.3 <a href="https://www.gnu.org/licenses/fdl-1.3.html" target="_blank"><sup>[?]</sup></a></label><label for="lic_cc-by-nc"><input type="radio" name="d[license]" value="cc-by-nc" id="lic_cc-by-nc">CC Attribution-Noncommercial 4.0 International <a href="https://creativecommons.org/licenses/by-nc/4.0/deed.zh" target="_blank"><sup>[?]</sup></a></label><label for="lic_cc-by-nc-sa"><input type="radio" name="d[license]" value="cc-by-nc-sa" id="lic_cc-by-nc-sa">CC Attribution-Noncommercial-Share Alike 4.0 International <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank"><sup>[?]</sup></a></label><label for="lic_0"><input type="radio" name="d[license]" value="0" id="lic_0">不要显示任何许可协议信息</label>            </fieldset>
+
+            <fieldset>
+                <p>请帮助我们改进 DokuWiki 的体验：</p>
+                <label for="pop">
+                    <input type="checkbox" name="d[pop]" id="pop"  checked="checked" />
+                    每个月向 DokuWiki 开发者发送匿名的使用数据                    <a href="https://www.dokuwiki.org/popularity" target="_blank"><sup>[?]</sup></a>
+                </label>
+            </fieldset>
+
+        </fieldset>
+        <fieldset id="process">
+            <button type="submit" name="submit">保存</button>
+        </fieldset>
+    </form>
+        </div>
+
+
+    <div style="clear: both">
+        <a href="https://dokuwiki.org/"><img src="lib/tpl/dokuwiki/images/button-dw.png" alt="driven by DokuWiki"/></a>
+        <a href="https://php.net"><img src="lib/tpl/dokuwiki/images/button-php.gif" alt="powered by PHP"/></a>
+    </div>
+    </body>
+    </html>

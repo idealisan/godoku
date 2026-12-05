@@ -413,17 +413,13 @@ func sGetPageBackLinks(ctx context.Context, args []Value) (Value, error) {
 	}
 	// Backlinks come from the metadata index; scan all pages and resolve
 	// internal links against the target id.
-	ids, err := s.Store.ListPages(ctx, "")
+	ids, err := readablePages(ctx, s)
 	if err != nil {
 		return Nil(), &RemoteError{Code: faultInternal, Message: err.Error(), Cause: err}
 	}
 	target := string(id)
-	indexed := indexedPages(s)
 	out := make([]Value, 0)
 	for _, candidate := range ids {
-		if !indexed[string(candidate)] {
-			continue
-		}
 		text, err := s.Store.ReadPage(ctx, candidate, 0)
 		if err != nil {
 			continue
@@ -990,15 +986,34 @@ func sACLCheck(ctx context.Context, args []Value) (Value, error) {
 			Code: 114, Message: "Only admins are allowed to check ACL for other users",
 		}}
 	}
+	// PHP resolves the *target* user's groups via $auth->getUserData() when
+	// no explicit groups were supplied. The caller's groups must never be
+	// substituted, and the caller's admin flag must not be copied onto the
+	// target principal (that would force access to 8).
 	groups := make([]string, 0)
-	if len(args) > 2 && args[2].kind == kindArray {
-		for _, g := range args[2].List() {
-			groups = append(groups, g.phpString())
+	if len(args) > 2 && args[2].kind != kindNil {
+		switch args[2].kind {
+		case kindArray:
+			for _, g := range args[2].List() {
+				groups = append(groups, g.phpString())
+			}
+		case kindString:
+			// legacyAclCheck casts the groups argument to string.
+			if args[2].phpString() != "" {
+				groups = append(groups, args[2].phpString())
+			}
 		}
-	} else if s.Auth != nil {
-		groups = currentPrincipal(ctx, s).Groups
 	}
-	p := wiki.Principal{User: user, Groups: groups, Admin: admin}
+	if len(groups) == 0 && s.Auth != nil {
+		if info, ok := s.Auth.UserInfo(ctx, user); ok {
+			groups = append(groups, info.Groups...)
+		}
+	}
+	targetAdmin := false
+	if s.Auth != nil {
+		targetAdmin = s.Auth.IsAdmin(wiki.Principal{User: user, Groups: groups})
+	}
+	p := wiki.Principal{User: user, Groups: groups, Admin: targetAdmin}
 	if s.Auth == nil {
 		return Int(8), nil
 	}

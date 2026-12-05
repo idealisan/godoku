@@ -18,8 +18,8 @@ func ParserConfig(cfg site.Config, rc wiki.RenderContext) parser.Config {
 	if cfg.SiteURL != "" {
 		p.SiteURL = cfg.SiteURL
 	}
-	if cfg.SecuritySalt != "" {
-		p.MediaSalt = cfg.SecuritySalt
+	if salt := cfg.EffectiveSecuritySalt(); salt != "" {
+		p.MediaSalt = salt
 	}
 	if cfg.MaxSectionLevel > 0 {
 		p.MaxSectionLevel = cfg.MaxSectionLevel

@@ -668,7 +668,9 @@ func renderDetailContent(h *Handler, m templateModel, wl func(id, do string) str
 	}
 	b.WriteString("                <div class=\"page group\">\n                                                            <!-- detail start -->\n")
 	if d.error != "" {
-		fmt.Fprintf(&b, "                    <h1>%s</h1>\n", hsc(d.error))
+		// PHP's detail.php emits the heading and the closing div on the
+		// same line, with no extra indentation between them.
+		fmt.Fprintf(&b, "                    <h1>%s</h1>", hsc(d.error))
 	} else {
 		fmt.Fprintf(&b, "                                                                    <h1>%s</h1>\n\n", hsc(d.fileName))
 		fmt.Fprintf(&b, "                        <a href=\"%s\" title=\"View original file\"><img width=\"%d\" height=\"%d\" class=\"img_detail\" alt=\"%s\" title=\"%s\" src=\"%s\"/></a>\n",
@@ -695,7 +697,11 @@ func renderDetailContent(h *Handler, m templateModel, wl func(id, do string) str
 		b.WriteString("                            <p>This list might not be complete due to ACL restrictions and hidden pages.</p>\n")
 		b.WriteString("                        </div>\n")
 	}
-	b.WriteString("                                                            </div>\n")
+	if d.error != "" {
+		b.WriteString("                </div>\n")
+	} else {
+		b.WriteString("                                                            </div>\n")
+	}
 	b.WriteString("                <!-- detail stop -->\n                                \n                \n")
 	b.WriteString("            </div></main><!-- /content -->\n\n")
 	return b.String()
