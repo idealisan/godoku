@@ -165,7 +165,7 @@ func (s *Server) serveJSONRPC(w http.ResponseWriter, r *http.Request) {
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
 		ct = ct[:i]
 	}
-	if strings.ToLower(strings.TrimSpace(ct)) != "application/json" {
+	if strings.ToLower(ct) != "application/json" {
 		fail(http.StatusUnsupportedMediaType, faultBadRequest, "JSON-RPC server only accepts application/json requests")
 		return
 	}
