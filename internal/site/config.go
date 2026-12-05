@@ -24,6 +24,10 @@ type Config struct {
 	DataDir string
 	// AssetsDir is the root of lib/ assets; empty uses embedded assets.
 	AssetsDir string
+	// PluginDir is the path to lib/plugins, used by the ~~INFO:syntaxplugins~~
+	// macro to list installed plugins. Empty derives <root>/lib/plugins from
+	// AssetsDir (which points at <root>/lib) via PluginDirPath.
+	PluginDir string
 	// BaseURL is DOKU_BASE, the URL prefix of the wiki (default "/").
 	BaseURL string
 	// SiteURL is DOKU_URL, the absolute URL of the wiki.
@@ -278,4 +282,18 @@ func (c Config) MetaDirPath() string {
 		return c.MetaDir
 	}
 	return filepath.Join(c.DataDir, "meta")
+}
+
+// PluginDirPath returns the configured plugin directory. When PluginDir is
+// empty it derives <root>/lib/plugins from AssetsDir (which points at
+// <root>/lib), matching DokuWiki's plugin locations. An empty AssetsDir
+// leaves the result empty so the parser can fall back to "no info about …".
+func (c Config) PluginDirPath() string {
+	if c.PluginDir != "" {
+		return c.PluginDir
+	}
+	if c.AssetsDir == "" {
+		return ""
+	}
+	return filepath.Join(c.AssetsDir, "plugins")
 }

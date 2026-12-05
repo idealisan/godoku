@@ -30,6 +30,11 @@ func ParserConfig(cfg site.Config, rc wiki.RenderContext) parser.Config {
 	if cfg.UseSlash {
 		p.UseSlash = true
 	}
+	// The ~~INFO:…~~ macro reads plugin metadata from lib/plugins at render
+	// time. Derive it from AssetsDir unless explicitly configured.
+	if dir := cfg.PluginDirPath(); dir != "" {
+		p.PluginDir = dir
+	}
 	if rc.PageID != "" {
 		p.PageID = string(rc.PageID)
 	}
