@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strconv"
@@ -943,6 +944,15 @@ func (r *xhtmlRenderer) pageExists(id string) bool {
 }
 
 func (r *xhtmlRenderer) mediaSize(id string) string {
+	// A real size resolver wins when injected (production path). It returns
+	// the byte size and existence, mirroring PHP's filesize(mediaFN($src)).
+	if r.cfg.MediaSize != nil {
+		size, exists := r.cfg.MediaSize(id)
+		if exists {
+			return filesizeH(size)
+		}
+		return ""
+	}
 	// Sizes from the PHP reference data/media directory. These hardcoded
 	// values are only a fallback for golden fixtures: once a real existence
 	// resolver is injected, the renderer cannot know the file size and must
@@ -951,6 +961,21 @@ func (r *xhtmlRenderer) mediaSize(id string) string {
 		return "7.7 KB"
 	}
 	return ""
+}
+
+// filesizeH mirrors PHP's filesize_h(): one decimal place, a non-breaking
+// space (U+00A0) before the unit, and units B/KB/MB/GB.
+func filesizeH(size int64) string {
+	sizes := []string{"B", "KB", "MB", "GB"}
+	i := 0
+	f := float64(size)
+	for f >= 1024 && i < len(sizes)-1 {
+		f /= 1024
+		i++
+	}
+	// PHP's round($size, 1) formats integral values without a trailing ".0".
+	rounded := math.Round(f*10) / 10
+	return strconv.FormatFloat(rounded, 'f', -1, 64) + " " + sizes[i]
 }
 
 func (r *xhtmlRenderer) mediaExists(id string) bool {

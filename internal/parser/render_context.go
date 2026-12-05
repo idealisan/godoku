@@ -117,8 +117,14 @@ func (p *Parser) Render(ctx context.Context, rc wiki.RenderContext, text string)
 	if cfg.PageExists == nil && p.pageExists != nil {
 		cfg.PageExists = p.pageExists
 	}
+	if p.cfg.MediaSize != nil {
+		cfg.MediaSize = p.cfg.MediaSize
+	}
 	if p.mediaExists != nil {
 		cfg.MediaExists = p.mediaExists
+	}
+	if p.mediaSize != nil {
+		cfg.MediaSize = p.mediaSize
 	}
 	// An explicit SetFootnoteStart(n>0) pins the first ID; otherwise keep the
 	// value from Config so callers configuring Config directly are not
@@ -241,6 +247,15 @@ func (p *Parser) SetPageExists(fn wiki.PageExistsFunc) {
 func (p *Parser) SetMediaExists(fn func(string) bool) {
 	p.mediaExists = fn
 	p.cfg.MediaExists = fn
+}
+
+// SetMediaSize injects the media-size resolver used by linkonly media links.
+// The resolver returns the file size in bytes and whether the file exists.
+// When injected, the hardcoded golden-fixture size fallback is not consulted,
+// matching PHP's filesize_h(filesize(mediaFN($src))) behaviour.
+func (p *Parser) SetMediaSize(fn func(id string) (int64, bool)) {
+	p.mediaSize = fn
+	p.cfg.MediaSize = fn
 }
 
 // SetFootnoteStart pins the first footnote ID for subsequent Render calls.
