@@ -38,11 +38,11 @@ import (
 // as in PHP (it is only a browser cache-buster).
 
 var (
-	reSourceMap  = regexp.MustCompile(`(?m)^\s*//[#@]\s*sourceMappingURL=[^\n]*\n?`)
-	reStyleEntry = regexp.MustCompile(`^\s*([^\s=;]+)\s*=\s*(.*?)\s*$`)
-	reLessVar    = regexp.MustCompile(`@([\w-]+)`)
+	reSourceMap     = regexp.MustCompile(`(?m)^\s*//[#@]\s*sourceMappingURL=[^\n]*\n?`)
+	reStyleEntry    = regexp.MustCompile(`^\s*([^\s=;]+)\s*=\s*(.*?)\s*$`)
+	reLessVar       = regexp.MustCompile(`@([\w-]+)`)
 	reIniVarComment = regexp.MustCompile(`@(ini_[\w-]+)`)
-	reURL        = regexp.MustCompile(`(?i)url\(\s*(['"]?)([^'")]+)(['"]?)\)`)
+	reURL           = regexp.MustCompile(`(?i)url\(\s*(['"]?)([^'")]+)(['"]?)\)`)
 )
 
 // assetFile reads a lib-relative file from AssetsDir or the embedded tree.
@@ -193,7 +193,7 @@ func (h *Handler) confFile(rel string) ([]byte, error) {
 		return os.ReadFile(filepath.Join(h.cfg.ConfDir, filepath.FromSlash(strings.TrimPrefix(rel, "conf/"))))
 	}
 	if h.cfg.AssetsDir != "" {
-		return os.ReadFile(filepath.Join(h.cfg.AssetsDir, filepath.FromSlash(strings.TrimPrefix(rel, "conf/"))))
+		return os.ReadFile(filepath.Join(h.cfg.AssetsDir, "conf", filepath.FromSlash(strings.TrimPrefix(rel, "conf/"))))
 	}
 	return bundledAssets.ReadFile("testdata/assets/" + rel)
 }
@@ -214,72 +214,16 @@ func (h *Handler) serveCSS(w http.ResponseWriter, r *http.Request) {
 	if tpl == "" {
 		tpl = h.cfg.Template
 	}
-	ini := h.loadStyleIni(tpl)
 	mediaTypes := []string{"screen", "all", "print", "speech"}
 	if q.Get("s") == "feed" {
 		mediaTypes = []string{"feed"}
 	}
 	modified := h.assetModTime("lib/tpl/" + tpl + "/style.ini")
-	var b strings.Builder
-	for _, media := range mediaTypes {
-		files := []string{"lib/styles/" + media + ".css"}
-		if media == "screen" {
-			files = append(files, "lib/scripts/jquery/jquery-ui-theme/smoothness.css")
-		}
-		for _, p := range h.pluginList() {
-			for _, candidate := range []string{
-				"lib/plugins/" + p + "/style.css",
-				"lib/plugins/" + p + "/style.less",
-			} {
-				if h.assetExists(candidate) {
-					files = append(files, candidate)
-				}
-			}
-		}
-		for _, f := range ini.stylesheets[media] {
-			if strings.HasPrefix(f, "/") {
-				continue
-			}
-			files = append(files, "lib/tpl/"+tpl+"/"+f)
-		}
-		b.WriteString("\n")
-		if h.cfg.CSSFeed || media != "feed" {
-			b.WriteString("/* START " + media + " styles */\n")
-		}
-		for _, rel := range files {
-			data, err := h.assetFile(rel)
-			if err != nil {
-				continue
-			}
-			if m := h.assetModTime(rel); m > modified {
-				modified = m
-			}
-			b.WriteString("\n/* XXXXXXXXX " + rel + " XXXXXXXXX */\n")
-			b.WriteString(stripSourceMaps(string(data)))
-		}
-		b.WriteString("\n/* END " + media + " styles */\n")
+	css, err := h.buildCSS(tpl, mediaTypes, h.cfg.CompressCSS)
+	if err != nil {
+		css = []byte("/* CSS compilation failed: " + err.Error() + " */")
 	}
-	css := b.String()
-	// style.ini replacements are converted to LESS variables by PHP. For
-	// static values we substitute directly; @ini_* usages in the sources are
-	// expanded by compileLess's variable table.
-	repl := make(map[string]string, len(ini.replacements))
-	for key, val := range ini.replacements {
-		repl[key] = val
-	}
-	css = strings.NewReplacer(pairs(repl)...).Replace(css)
-	// PHP creates `@ini_*` LESS variables from the style.ini [replacements]
-	// comments before compiling. Pass them to compileLess so usages such as
-	// `border: 1px solid @ini_border;` expand to the theme color.
-	css = compileLessWithVars(css, ini.iniVars)
-	if h.cfg.CompressCSS {
-		css = compressCSS(css)
-		css = mergeCSSRules(css)
-	}
-	if h.cfg.CSSDataURI > 0 {
-		css = embedSmallImages(css, h, h.cfg.CSSDataURI)
-	}
-	writeGeneratedBytes(w, []byte(css), modified)
+	writeGeneratedBytes(w, css, modified)
 }
 
 func pairs(m map[string]string) []string {
@@ -921,18 +865,21 @@ func compressJS(s string) string {
 			continue
 		}
 		if c == ' ' {
-			// Collapse repeated spaces. JSStrip keeps a single space only
-			// when it separates two identifier/keyword-like tokens; spaces
-			// before punctuation (e.g. "function (" -> "function(") are
-			// removed.
-			var next byte
-			for k := i + 1; k < len(s); k++ {
-				if s[k] != ' ' && s[k] != '\n' && s[k] != '\t' && s[k] != '\r' {
-					next = s[k]
-					break
-				}
+			// Match JSStrip's whitespace handling exactly. Whitespace is
+			// deleted when the previous output char or the immediately
+			// following input char is in its CHARS set. A '.' is not a
+			// CHARS byte, so a space before a chained ".method()" survives
+			// (e.g. "$outObj .html(...)"). Consecutive whitespace collapses
+			// because the next char is then another space (which is CHARS).
+			next := byte(0)
+			if i+1 < len(s) {
+				next = s[i+1]
 			}
-			if sPrev != 0 && isIdentByte(sPrev) && next != 0 && isIdentByte(next) {
+			keep := false
+			if next != 0 && !isJSStripChar(next) && sPrev != 0 && !isJSStripChar(sPrev) {
+				keep = true
+			}
+			if keep {
 				b.WriteByte(' ')
 			}
 			continue
@@ -943,6 +890,12 @@ func compressJS(s string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+// isJSStripChar reports whether c is in JSStrip's CHARS set. Spaces next to
+// such a character are always removed by the minifier.
+func isJSStripChar(c byte) bool {
+	return strings.IndexByte("^&|!+\\-*/%=\\?:;,{}()<>% \t\n\r'\"`[]~^", c) >= 0
 }
 
 func isIdentByte(c byte) bool {
